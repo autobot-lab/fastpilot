@@ -593,13 +593,15 @@ function blockReason(note) {
 }
 
 // Read the MJPEG stream with fetch and show each JPEG as a blob URL: works in every browser,
-// shows a static page's single frame, and stops (abort) when the view goes away.
-async function watch(img, url, onFirst, onError) {
+// shows a static page's single frame, and stops (abort) when the view goes away. A stream that
+// cannot go on ends with a text part: the reason, or (X-Fastpilot-End: finished) a run that ended.
+async function watch(img, url, onFirst, onError, onFinished) {
   const ctl = new AbortController();
   img._stop = () => ctl.abort();
   let shown = null;
   try {
     const r = await fetch(url, { signal: ctl.signal });
+    if (r.status === 410) { onFinished((await r.text()).replace(/^fastpilot ui: /, "").trim()); return; }
     if (!r.ok) throw new Error((await r.text()).replace(/^fastpilot ui: /, "").trim());
     const reader = r.body.getReader();
     let buf = new Uint8Array(0);
@@ -626,6 +628,12 @@ async function watch(img, url, onFirst, onError) {
         if (buf.length < at + 4 + len) break;
         const jpeg = buf.slice(at + 4, at + 4 + len);
         buf = buf.slice(at + 4 + len);
+        if (/Content-Type:\s*text\/plain/i.test(head)) {
+          const text = new TextDecoder().decode(jpeg);
+          if (/X-Fastpilot-End:\s*finished/i.test(head)) onFinished(text); else onError(text);
+          ctl.abort();
+          return;
+        }
         const next = URL.createObjectURL(new Blob([jpeg], { type: "image/jpeg" }));
         img.src = next;
         if (shown) URL.revokeObjectURL(shown); else onFirst();
@@ -656,6 +664,10 @@ function screenEl(s, big) {
   const start = () => watch(img, `/api/live/frames?pid=${s.pid}&session=${encodeURIComponent(s.id)}&fps=${fps}&w=${w}`, () => status.remove(), (why) => {
     status.replaceChildren(h("span", { class: "bad" }, "The screen cannot be shown: " + why),
       h("button", { class: "btn sm", onclick: () => { status.replaceChildren(h("div", { class: "spin" }), h("span", {}, "Connecting to the screen…")); start(); } }, "Try again"));
+    if (!box.contains(status)) box.append(status);
+  }, (text) => {
+    // Not an error: the session ended. No Try again; its steps stay below.
+    status.replaceChildren(h("span", { role: "status" }, text));
     if (!box.contains(status)) box.append(status);
   });
   start();

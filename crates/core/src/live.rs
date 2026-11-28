@@ -794,8 +794,9 @@ mod control {
     }
 }
 
-/// `ps` args of a `fastpilot ui` process: the program is named `fastpilot` and its first argument
-/// is `ui`. (A path with spaces is split by `ps`; the program is then found by its name.)
+/// `ps` args of a dashboard process: the program is named `fastpilot` and its first argument is
+/// `ui`, or it has no arguments at all (since E1, `fastpilot` alone opens the dashboard in its own
+/// process). (A path with spaces is split by `ps`; the program is then found by its name.)
 fn is_ui_command(args: &str) -> bool {
     let words: Vec<&str> = args.split_whitespace().collect();
     for i in 0..words.len() {
@@ -805,7 +806,7 @@ fn is_ui_command(args: &str) -> bool {
             return false;
         }
         if program.rsplit('/').next() == Some("fastpilot") {
-            return words.get(i + 1) == Some(&"ui");
+            return matches!(words.get(i + 1), None | Some(&"ui"));
         }
     }
     false
@@ -898,10 +899,20 @@ mod takeover_tests {
         assert!(super::is_ui_command("/usr/local/bin/fastpilot ui --no-open --port 7777\n"));
         assert!(super::is_ui_command("/Users/x/node_modules/fastpilot/vendor/fastpilot ui"));
         assert!(super::is_ui_command("/Users/my dir/fastpilot ui --no-open"));
-        for no in ["/usr/local/bin/fastpilot mcp", "python3 x.py fastpilot ui", "/bin/sh -c fastpilot", "fastpilot-ui ui", "/opt/notfastpilot ui", ""] {
+        for no in ["/usr/local/bin/fastpilot mcp", "python3 x.py fastpilot ui", "/bin/sh -c fastpilot", "fastpilot-ui ui", "/opt/notfastpilot ui", "/usr/local/bin/fastpilot --headful", ""] {
             assert!(!super::is_ui_command(no), "{no}");
         }
         assert_eq!(super::token().len(), 32);
+    }
+
+    /// E14 (v0.7.4): `fastpilot` alone runs the dashboard in its own process (E1), and `ps` shows
+    /// it without `ui`. The run process refused that dashboard, so every Android and iOS frame
+    /// failed and Live showed "no picture from this session" for every device session.
+    #[test]
+    fn the_dashboard_started_as_fastpilot_alone_counts() {
+        assert!(super::is_ui_command("/opt/homebrew/lib/node_modules/fastpilot/vendor/fastpilot\n"));
+        assert!(super::is_ui_command("/Users/my dir/fastpilot"));
+        assert!(super::is_ui_command("fastpilot"));
         assert_ne!(super::token(), super::token());
     }
 }

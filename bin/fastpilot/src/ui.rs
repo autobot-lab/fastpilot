@@ -1598,29 +1598,93 @@ async fn control(_pid: u32, _req: &Value) -> Result<Value, String> {
     Err("Take over is not available on this system yet".to_owned())
 }
 
+/// The text the page shows for a session that has ended (its process stopped or closed it).
+const RUN_FINISHED: &str = "This run has finished.";
+
+/// Why a device frame did not come, for the page.
+#[derive(Debug, PartialEq)]
+enum NoFrame {
+    /// The session has ended: not an error.
+    Finished,
+    /// A reason that may pass (a busy device): the next frame is tried.
+    Busy(String),
+    /// A reason that stays: the stream ends with it.
+    Stuck(String),
+}
+
+/// The run process' answer (or the socket's failure) in plain words that follow "The screen cannot
+/// be shown: " on the page. `alive`: the session is still in the run process' live state.
+fn no_frame(err: &str, alive: bool) -> NoFrame {
+    if !alive || err.contains("is gone") {
+        return NoFrame::Finished;
+    }
+    if err.starts_with("only fastpilot ui may use this socket") {
+        return NoFrame::Stuck("this dashboard and the test run come from different fastpilot installations. Open the dashboard with the same fastpilot that runs the tests".into());
+    }
+    if err.starts_with("that fastpilot process does not take control") {
+        return NoFrame::Stuck("the fastpilot process that runs this session does not answer. If it is an older version, update fastpilot and run the test again".into());
+    }
+    if err.contains("within 20 seconds") {
+        return NoFrame::Busy("the device sent no picture within 20 seconds. It may be busy".into());
+    }
+    let err: String = err.chars().take(200).collect();
+    NoFrame::Busy(format!("the device could not take a screenshot ({err})"))
+}
+
+/// Whether `session` of process `pid` is still in the live state (a closed session or a stopped
+/// process is not).
+fn session_alive(pid: u32, session: &str) -> bool {
+    fastpilot_core::live::read_all().into_iter().filter(|p| p.pid == pid).flat_map(|p| p.sessions).any(|s| s.id == session)
+}
+
+/// The last part of a frame stream that ends without a picture: plain text the page shows,
+/// `X-Fastpilot-End: finished` for a session that has ended, `error` otherwise.
+fn end_part(why: &NoFrame) -> Vec<u8> {
+    let (kind, text) = match why {
+        NoFrame::Finished => ("finished", RUN_FINISHED),
+        NoFrame::Busy(t) | NoFrame::Stuck(t) => ("error", t.as_str()),
+    };
+    let mut part = format!("Content-Type: text/plain; charset=utf-8\r\nX-Fastpilot-End: {kind}\r\nContent-Length: {}\r\n\r\n", text.len()).into_bytes();
+    part.extend_from_slice(text.as_bytes());
+    part.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    part
+}
+
 /// Android / iOS screens: the device's own screenshot, asked from the fastpilot process that holds
-/// the session, at most `fps` per second, only while the page reads this stream.
+/// the session, at most `fps` per second, only while the page reads this stream. When no picture
+/// can come, the stream ends with the reason (`end_part`) instead of ending silently (E14).
 fn device_frames(pid: u32, session: String, fps: u64) -> Response {
     let period = std::time::Duration::from_millis(1000 / fps.max(1));
-    let frames = futures_util::stream::unfold((None::<tokio::time::Instant>, 0u32), move |(last, failures)| {
+    // State: when the last request started, failures in a row, and whether the stream has ended.
+    let frames = futures_util::stream::unfold((None::<tokio::time::Instant>, 0u32, false), move |(last, failures, ended)| {
         let session = session.clone();
         async move {
+            if ended {
+                return None;
+            }
             if let Some(last) = last {
                 tokio::time::sleep_until(last + period).await;
             }
             let started = tokio::time::Instant::now();
-            match control(pid, &json!({ "op": "frame", "session": session })).await {
+            let why = match control(pid, &json!({ "op": "frame", "session": session })).await {
                 Ok(v) => {
                     use base64::Engine;
-                    let jpeg = base64::engine::general_purpose::STANDARD.decode(v["jpeg"].as_str().unwrap_or("")).ok()?;
-                    let mut part = format!("Content-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.len()).into_bytes();
-                    part.extend_from_slice(&jpeg);
-                    part.extend_from_slice(format!("\r\n--{BOUNDARY}\r\n").as_bytes());
-                    Some((Ok::<_, std::io::Error>(part), (Some(started), 0)))
+                    match base64::engine::general_purpose::STANDARD.decode(v["jpeg"].as_str().unwrap_or("")) {
+                        Ok(jpeg) if !jpeg.is_empty() => {
+                            let mut part = format!("Content-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.len()).into_bytes();
+                            part.extend_from_slice(&jpeg);
+                            part.extend_from_slice(format!("\r\n--{BOUNDARY}\r\n").as_bytes());
+                            return Some((Ok::<_, std::io::Error>(part), (Some(started), 0, false)));
+                        }
+                        _ => NoFrame::Busy("the device sent an empty or broken picture".into()),
+                    }
                 }
+                Err(e) => no_frame(&e, session_alive(pid, &session)),
+            };
+            match why {
                 // A busy device may miss a frame; three in a row end the stream.
-                Err(_) if failures < 2 => Some((Ok(Vec::new()), (Some(started), failures + 1))),
-                Err(_) => None,
+                NoFrame::Busy(_) if failures < 2 => Some((Ok(Vec::new()), (Some(started), failures + 1, false))),
+                why => Some((Ok(end_part(&why)), (Some(started), failures + 1, true))),
             }
         }
     });
@@ -2059,7 +2123,8 @@ async fn frames(Query(q): Query<std::collections::HashMap<String, String>>) -> R
     let width = q.get("w").and_then(|w| w.parse::<u32>().ok()).unwrap_or(480).clamp(160, 1920);
     let found = fastpilot_core::live::read_all().into_iter().filter(|p| p.pid == pid).flat_map(|p| p.sessions).find(|s| &s.id == session);
     let Some(found) = found else {
-        return refuse(StatusCode::NOT_FOUND, "there is no session with that name");
+        // The page polls the list once a second: a session it still shows has just ended (E14).
+        return refuse(StatusCode::GONE, RUN_FINISHED);
     };
     let Some(screen) = found.screen else {
         if matches!(found.platform.as_str(), "android" | "ios") && can_control(pid) {
@@ -2122,5 +2187,97 @@ mod session_tests {
         let me = ui.new_session(None).expect("session");
         ui.drop_all_but(&me);
         assert!(ui.session(&me).is_some() && ui.session(&other).is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod device_frame_tests {
+    use super::*;
+
+    /// A fake run process: its live record (with `session` when `alive`) and a control socket
+    /// that answers every request with `answer`. Returns how many requests came.
+    fn fake_run(dir: &std::path::Path, pid: u32, alive: bool, answer: Value) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let sessions = if alive { json!([{ "id": "android1", "platform": "android", "started_ms": 1 }]) } else { json!([]) };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let rec = json!({ "pid": pid, "kind": "mcp", "updated_ms": now, "sessions": sessions, "flows": [] });
+        std::fs::write(dir.join(format!("{pid}.json")), rec.to_string()).expect("live record");
+        let path = dir.join(format!("{pid}.sock"));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            while let Ok((s, _)) = listener.accept().await {
+                let (r, mut w) = s.into_split();
+                let mut line = String::new();
+                let _ = tokio::io::BufReader::new(r).read_line(&mut line).await;
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = w.write_all(format!("{answer}\n").as_bytes()).await;
+            }
+        });
+        asked
+    }
+
+    async fn body_of(pid: u32) -> String {
+        let r = device_frames(pid, "android1".into(), 3);
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.expect("body");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// E14 (v0.7.4): when no device picture could come, the stream ended silently and Live showed
+    /// only "no picture from this session". The stream now ends with the reason in plain words, a
+    /// lasting reason without retries, and an ended session as "This run has finished." (not an
+    /// error).
+    #[test]
+    fn a_frame_stream_without_pictures_ends_with_its_reason() {
+        let dir = std::env::temp_dir().join(format!("fdd-e14-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        // SAFETY: test-only; no other test in this binary reads FASTPILOT_LIVE_DIR.
+        unsafe { std::env::set_var("FASTPILOT_LIVE_DIR", &dir) };
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+        rt.block_on(async {
+            // The run process refuses this dashboard: the reason, at once, asked only once.
+            let asked = fake_run(&dir, 4_000_001, true, json!({ "ok": false, "error": "only fastpilot ui may use this socket: start `fastpilot ui` from the same installation" }));
+            let body = body_of(4_000_001).await;
+            assert!(body.contains("X-Fastpilot-End: error") && body.contains("different fastpilot installations"), "{body}");
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "a lasting reason is not retried");
+
+            // The device fails to take a screenshot: tried three times, then its error.
+            let asked = fake_run(&dir, 4_000_002, true, json!({ "ok": false, "error": "adb: device offline" }));
+            let body = body_of(4_000_002).await;
+            assert!(body.contains("X-Fastpilot-End: error") && body.contains("the device could not take a screenshot (adb: device offline)"), "{body}");
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+            // The session has ended in the run process: finished, not an error.
+            fake_run(&dir, 4_000_003, true, json!({ "ok": false, "error": "session `android1` is gone" }));
+            let body = body_of(4_000_003).await;
+            assert!(body.contains("X-Fastpilot-End: finished") && body.contains(RUN_FINISHED), "{body}");
+
+            // The run process has stopped (no socket, session no longer listed): finished too.
+            fake_run(&dir, 4_000_004, false, json!({ "ok": false }));
+            let _ = std::fs::remove_file(dir.join("4000004.sock"));
+            let body = body_of(4_000_004).await;
+            assert!(body.contains("X-Fastpilot-End: finished") && body.contains(RUN_FINISHED), "{body}");
+
+            // Pictures still pass through.
+            use base64::Engine;
+            fake_run(&dir, 4_000_005, true, json!({ "ok": true, "jpeg": base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8jpeg") }));
+            let r = device_frames(4_000_005, "android1".into(), 3);
+            let mut s = r.into_body().into_data_stream();
+            let mut seen = Vec::new();
+            while let Some(Ok(b)) = futures_util::StreamExt::next(&mut s).await {
+                seen.extend_from_slice(&b);
+                if seen.windows(10).any(|w| w == b"image/jpeg") {
+                    break;
+                }
+            }
+            assert!(String::from_utf8_lossy(&seen).contains("Content-Type: image/jpeg"));
+        });
+        // A session the page still shows but the run no longer lists: 410 with the same words.
+        let r = rt.block_on(frames(Query([("pid".to_owned(), "4000004".to_owned()), ("session".to_owned(), "android1".to_owned())].into_iter().collect())));
+        assert_eq!(r.status(), StatusCode::GONE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
