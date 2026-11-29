@@ -160,6 +160,34 @@ fn an_old_claude_code_is_a_failure_with_the_fix() {
     assert!(ok && out.contains("✓") && !out.contains("too old"), "{out}");
 }
 
+/// X1 (v0.7.5, FastTest on npm 0.7.4, fresh HOME): `doctor` said ✓ Claude Code because only its
+/// version was checked; signed out, every Chat message then stopped at "Sign in to Claude". Now the
+/// line says it needs a sign-in and how. A Claude Code that cannot tell (no `auth status`) stays ✓.
+#[test]
+fn a_claude_code_that_is_not_signed_in_needs_a_sign_in() {
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-claude/claude");
+    let doctor = |env: &[(&str, &str)]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_fastpilot"));
+        let home = std::env::temp_dir().join(format!("fp-cli-x1-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("home");
+        cmd.args(["doctor", "run"]).current_dir(ROOT).env("HOME", &home).env_remove("FASTPILOT_CONFIG").env("FASTPILOT_CLAUDE", fake).stdin(std::process::Stdio::null());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("doctor");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    let line = |out: &str| out.lines().find(|l| l.contains("Claude Code ") && !l.contains("registration")).unwrap_or("").to_owned();
+    let out = doctor(&[("FAKE_CLAUDE_NOLOGIN", "1")]);
+    assert!(line(&out).starts_with("  ! Claude Code") && line(&out).ends_with("9.9.9 (Claude Code, fake): not signed in"), "{out}");
+    assert!(out.contains(&format!("→ sign in once: run `{fake}` in Terminal, or press Sign in to Claude on the Device page")), "{out}");
+    let out = doctor(&[]);
+    assert!(line(&out).starts_with("  ✓ Claude Code") && !out.contains("not signed in"), "{out}");
+    let out = doctor(&[("FAKE_CLAUDE_AUTH", "unknown")]);
+    assert!(line(&out).starts_with("  ✓ Claude Code") && !out.contains("not signed in"), "{out}");
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("fp-cli-x1-{}", std::process::id())));
+}
+
 /// QA v0.6 Low 8: `fastpilot … | head -1` must not panic with "Broken pipe" when the reader stops
 /// early. The read end is closed before fastpilot starts, so its first print meets a closed pipe.
 #[cfg(unix)]

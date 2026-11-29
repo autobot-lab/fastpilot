@@ -41,10 +41,13 @@ pub struct Check {
     /// Device serials behind `detail` (`emulator-5556`), printed only with `--verbose`: people
     /// see the kind of device, developers who need the id ask for it (FastTest, final report).
     pub ids: Option<String>,
+    /// A button the Device page shows for this check (X1: `claude_signin`, the Chat card's "Sign in
+    /// to Claude").
+    pub action: Option<&'static str>,
 }
 
 pub(crate) fn check(area: &'static str, name: &str, status: Status, detail: impl Into<String>) -> Check {
-    Check { area, name: name.to_owned(), status, detail: detail.into(), hint: None, fixes: Vec::new(), screen: None, screen_hint: None, ids: None }
+    Check { area, name: name.to_owned(), status, detail: detail.into(), hint: None, fixes: Vec::new(), screen: None, screen_hint: None, ids: None, action: None }
 }
 
 impl Check {
@@ -55,6 +58,10 @@ impl Check {
     }
     fn ids(mut self, ids: Vec<String>) -> Self {
         self.ids = Some(ids.join(", ")).filter(|s| !s.is_empty());
+        self
+    }
+    fn action(mut self, a: &'static str) -> Self {
+        self.action = Some(a);
         self
     }
     fn hint(mut self, h: impl Into<String>) -> Self {
@@ -278,7 +285,17 @@ pub async fn agent() -> Vec<Check> {
             // QA B1: an old Claude Code started, so init said ✓, then every Chat message failed.
             match crate::run::claude_too_old(&line) {
                 Some(why) => check("run", "Claude Code", Status::Fail, format!("{line}: too old")).hint(why),
-                None => check("run", "Claude Code", Status::Ok, line),
+                // X1 (v0.7.5): installed is not enough; signed out, every Chat message stops at
+                // "Sign in to Claude". No `setup` fix: the sign-in is a browser step, and
+                // `setup --yes` must not wait for one.
+                None => match crate::run::claude_signed_in().await {
+                    Some(false) => check("run", "Claude Code", Status::Warn, format!("{line}: not signed in"))
+                        // The same command the Chat card's "Sign in to Claude" opens in Terminal.
+                        .hint(format!("sign in once: run `{claude}` in Terminal, or press Sign in to Claude on the Device page"))
+                        .screen("Installed, not signed in", Some("fastpilot uses your Claude account to understand what you say. Sign in once."))
+                        .action("claude_signin"),
+                    _ => check("run", "Claude Code", Status::Ok, line),
+                },
             }
         }
         None => check("run", "Claude Code", Status::Warn, format!("`{claude}` not found (only `fastpilot run` needs it)"))

@@ -374,6 +374,29 @@ fn ui_doctor_shows_no_paths_or_device_ids() {
 
 /// Whoever started `fastpilot ui` may stop reading its output (a script that only wanted the link):
 /// the server keeps running instead of dying on a broken pipe (flaky "connection reset" in tests).
+/// X1 (v0.7.5): the Device page said "Ready" for a Claude Code that is installed but not signed in.
+/// Its check now asks for the sign-in (the page shows "Needs sign-in" and the Chat card's button).
+#[test]
+fn ui_doctor_says_claude_code_needs_a_sign_in() {
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-claude/claude");
+    for (name, out) in [("doctor-signed-out", "1"), ("doctor-signed-in", "0")] {
+        let ui = start(name, &[("FASTPILOT_CLAUDE", fake), ("FAKE_CLAUDE_NOLOGIN", out)]);
+        let p = ui.port;
+        let r = http(p, "GET", &format!("/?code={}", ui.code), &[], "");
+        let session = r.header("set-cookie").and_then(|c| c.split(';').next().map(str::to_owned)).expect("cookie");
+        let r = http(p, "GET", "/api/doctor?area=run", &[("Cookie", session)], "");
+        assert_eq!(r.status, 200, "{}", r.text());
+        let v: serde_json::Value = serde_json::from_str(&r.text()).expect("json");
+        let c = v["checks"].as_array().and_then(|a| a.iter().find(|c| c["name"] == "Claude Code")).cloned().expect("Claude Code check");
+        if out == "1" {
+            assert_eq!((c["status"].as_str(), c["action"].as_str(), c["detail"].as_str()), (Some("warn"), Some("claude_signin"), Some("Installed, not signed in")), "{c}");
+            assert_eq!(c["hint"], "fastpilot uses your Claude account to understand what you say. Sign in once.", "{c}");
+        } else {
+            assert_eq!((c["status"].as_str(), c["action"].as_str()), (Some("ok"), None), "{c}");
+        }
+    }
+}
+
 #[test]
 fn ui_survives_a_closed_stdout() {
     let home = std::env::temp_dir().join(format!("fp-ui-pipe-{}", std::process::id()));

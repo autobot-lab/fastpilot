@@ -685,3 +685,27 @@ async fn the_device_page_counts_in_words() {
     let tops = eval(c, "(() => { const row = (status) => ({ area: 'web', name: 'x', status, detail: 'x' }); const top = (checks) => { doctorCache = { at: new Date(), checks }; pageDevice(); return document.querySelector('#top .pill').textContent; }; return [top([row('ok'), row('warn')]), top([row('ok'), row('ok'), row('warn'), row('fail')]), top([row('ok')])].join('|'); })()").await;
     assert_eq!(tops, "\"● 1 ready · 1 needs attention|● 2 ready · 2 need attention|● 1 ready · 0 need attention\"");
 }
+
+/// X1 (v0.7.5): a Claude Code that is installed but not signed in showed "Ready" on the Device page.
+/// Its row now says "Needs sign-in", counts as needing attention, and has the Chat card's button
+/// (the sign-in request is caught here: nothing opens Terminal or touches a Claude login).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_device_page_asks_to_sign_in_to_claude() {
+    if !chrome_available() {
+        return eprintln!("skipping: no Chrome");
+    }
+    let d = dashboard("ui-x1", |_| {}).await;
+    let c = &d.client;
+    open(c, "#/device", "Device").await;
+    for _ in 0..100 {
+        if eval(c, "String(!doctorBusy && !!doctorCache)").await == "\"true\"" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let row = eval(c, "(() => { window.__asked = null; const real = api; window.api = async (p, b) => { if (p === '/api/claude/signin') { window.__asked = p; return { opened: true, message: 'Terminal opened with Claude Code. Sign in there, then come back here.' }; } return real(p, b); }; doctorCache = { at: new Date(), checks: [{ area: 'run', name: 'Claude Code', status: 'warn', detail: 'Installed, not signed in', hint: 'fastpilot uses your Claude account to understand what you say. Sign in once.', action: 'claude_signin' }, { area: 'web', name: 'Chrome', status: 'ok', detail: 'ok' }] }; pageDevice(); const r = [...document.querySelectorAll('#body .row')].find((x) => x.textContent.includes('Claude Code')); return [r.querySelector('.tag').textContent, r.querySelector('.hint').textContent, [...r.querySelectorAll('button')].map((b) => b.textContent).join(','), document.getElementById('top').textContent].join('|'); })()").await;
+    assert_eq!(row, "\"Needs sign-in|→ fastpilot uses your Claude account to understand what you say. Sign in once.|Sign in to Claude|Device● 1 ready · 1 needs attention\"");
+    eval(c, "(() => { [...document.querySelectorAll('#body .row button')].find((b) => b.textContent === 'Sign in to Claude').click(); return 'ok'; })()").await;
+    see(c, "Terminal opened with Claude Code. Sign in there, then come back here.").await;
+    assert_eq!(eval(c, "window.__asked").await, "\"/api/claude/signin\"");
+}
