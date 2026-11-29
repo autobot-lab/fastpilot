@@ -134,7 +134,9 @@ async fn live_panel_shows_a_running_web_session() {
     // The screen: JPEG frames, only with the cookie, only for a session that exists.
     let frames = format!("/api/live/frames?pid={pid}&session=shop&fps=4&w=640");
     assert_eq!(get(port, &frames, None, 1 << 16).0, 401);
-    assert_eq!(get(port, &format!("/api/live/frames?pid={pid}&session=nope"), Some(&cookie), 1 << 16).0, 404);
+    // A session the run does not list (any more): 410 and the words the page shows (E14).
+    let (status, body) = get(port, &format!("/api/live/frames?pid={pid}&session=nope"), Some(&cookie), 1 << 16);
+    assert_eq!((status, String::from_utf8_lossy(&body).trim()), (410, "fastpilot ui: This run has finished."));
     let (status, body) = get(port, &frames, Some(&cookie), 64 * 1024);
     assert_eq!(status, 200);
     // Chunked on the wire: look for the multipart parts and a JPEG start inside.
@@ -153,6 +155,9 @@ async fn live_panel_shows_a_running_web_session() {
     assert!(ok, "{out}");
     let (_, body) = get(port, "/api/live", Some(&cookie), 1 << 20);
     assert_eq!(serde_json::from_slice::<Value>(&body).expect("json")["sessions"], json!([]));
+    // The page may still ask for the stopped session's screen: it is told the run has finished.
+    let (status, body) = get(port, &frames, Some(&cookie), 1 << 16);
+    assert_eq!((status, String::from_utf8_lossy(&body).trim()), (410, "fastpilot ui: This run has finished."));
     client.cancel().await.expect("shutdown");
     // The server's file goes with it.
     std::thread::sleep(Duration::from_millis(500));

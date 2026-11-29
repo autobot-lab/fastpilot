@@ -29,6 +29,21 @@ async fn call(client: &Client, tool: &'static str, args: Value) -> (bool, String
     (res.is_error != Some(true), text)
 }
 
+/// Starts the web session `id` on `page`. On a loaded machine (the release gate runs many Chrome
+/// tests at once) Chrome can miss the 30 s CDP deadline; that is the machine, not the guard under
+/// test, so a timeout is tried again, at most three times in all, and each retry is printed.
+async fn start_web(client: &Client, id: &str, page: &str) {
+    let flow = format!("- session: {{ start: {id}, platform: web, target: \"{page}\" }}\n");
+    for attempt in 1..=3 {
+        let (ok, out) = call(client, "run_flow", json!({ "flow": flow })).await;
+        if ok {
+            return;
+        }
+        assert!(attempt < 3 && out.contains("timed out"), "session {id} did not start (attempt {attempt}): {out}");
+        eprintln!("session {id}: Chrome timed out on attempt {attempt}, trying again: {out}");
+    }
+}
+
 struct Ui {
     child: std::process::Child,
     port: u16,
@@ -56,6 +71,18 @@ fn request(ui: &Ui, method: &str, path: &str, body: &str) -> (u16, String) {
     (status, raw.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default())
 }
 
+/// This test's live folder, empty, in a folder of its own. Run processes keep their device queue
+/// next to the live folder (`../claims`). With the live folder straight in the temp folder, all
+/// tests here (four sessions at once) and any other test doing the same shared one queue of three
+/// (`max_parallel`), so a session could wait in line behind another test.
+fn live_dir(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("fp-take-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let live = root.join("live");
+    std::fs::create_dir_all(&live).expect("live folder");
+    live
+}
+
 fn start_ui(live: &Path) -> Ui {
     start_ui_from(Path::new(env!("CARGO_BIN_EXE_fastpilot")), live)
 }
@@ -63,6 +90,9 @@ fn start_ui(live: &Path) -> Ui {
 fn start_ui_from(program: &Path, live: &Path) -> Ui {
     let mut child = std::process::Command::new(program)
         .args(["ui", "--no-open"])
+        .env("HOME", live.join("ui-home"))
+        .env("FASTPILOT_KEYSTORE", "file")
+        .env_remove("FASTPILOT_CONFIG")
         .env("FASTPILOT_LIVE_DIR", live)
         .env_remove("FASTPILOT_LIVE_ANY_PEER")
         .stdout(std::process::Stdio::piped())
@@ -94,8 +124,7 @@ async fn takeovers_belong_to_the_page_and_end_when_it_goes() {
     if !chrome_available() {
         return eprintln!("skipping: no Chrome");
     }
-    let live = std::env::temp_dir().join(format!("fp-take-guard-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&live);
+    let live = live_dir("guard");
     let (l2, home) = (live.clone(), live.join("home"));
     std::fs::create_dir_all(&home).expect("home");
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fastpilot")).configure(move |c| {
@@ -103,8 +132,7 @@ async fn takeovers_belong_to_the_page_and_end_when_it_goes() {
     });
     let client: Client = ().serve(TokioChildProcess::new(cmd).expect("spawn")).await.expect("initialize");
     let page = format!("file://{ROOT}/examples/demo/login.html");
-    let (ok, out) = call(&client, "run_flow", json!({ "flow": format!("- session: {{ start: shop, platform: web, target: \"{page}\" }}\n") })).await;
-    assert!(ok, "{out}");
+    start_web(&client, "shop", &page).await;
 
     // A script (here: this test) on the socket itself is turned away, for every request.
     let sock = std::fs::read_dir(&live).expect("live").flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "sock")).expect("socket");
@@ -146,7 +174,7 @@ async fn takeovers_belong_to_the_page_and_end_when_it_goes() {
     }
     drop(b);
     client.cancel().await.expect("shutdown");
-    let _ = std::fs::remove_dir_all(live);
+    let _ = std::fs::remove_dir_all(live.parent().expect("test folder"));
 }
 
 /// v0.3.1 (FastTest T1): a program merely named `fastpilot`, run with `ui`, is not this fastpilot:
@@ -157,8 +185,7 @@ async fn takeover_needs_this_installation_and_can_be_switched_off() {
     if !chrome_available() {
         return eprintln!("skipping: no Chrome");
     }
-    let live = std::env::temp_dir().join(format!("fp-take-path-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&live);
+    let live = live_dir("path");
     let home = live.join("home");
     std::fs::create_dir_all(&home).expect("home");
     let page = format!("file://{ROOT}/examples/demo/login.html");
@@ -177,8 +204,7 @@ async fn takeover_needs_this_installation_and_can_be_switched_off() {
     let on: Client = ().serve(mcp(false)).await.expect("initialize");
     let off: Client = ().serve(mcp(true)).await.expect("initialize");
     for (c, id) in [(&on, "shop"), (&off, "locked")] {
-        let (ok, out) = call(c, "run_flow", json!({ "flow": format!("- session: {{ start: {id}, platform: web, target: \"{page}\" }}\n") })).await;
-        assert!(ok, "{out}");
+        start_web(c, id, &page).await;
     }
 
     // A copy of the real binary in another folder, still named `fastpilot`, run as `fastpilot ui`.
@@ -206,7 +232,7 @@ async fn takeover_needs_this_installation_and_can_be_switched_off() {
     drop(ui);
     on.cancel().await.expect("shutdown");
     off.cancel().await.expect("shutdown");
-    let _ = std::fs::remove_dir_all(live);
+    let _ = std::fs::remove_dir_all(live.parent().expect("test folder"));
 }
 
 /// The dashboard as `fastpilot` alone starts it (E1): no `ui` argument, the browser opened by a
@@ -270,8 +296,7 @@ async fn the_dashboard_started_as_fastpilot_alone_may_take_over() {
     if !chrome_available() {
         return eprintln!("skipping: no Chrome");
     }
-    let live = std::env::temp_dir().join(format!("fp-take-bare-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&live);
+    let live = live_dir("bare");
     let (l2, home) = (live.clone(), live.join("home"));
     std::fs::create_dir_all(&home).expect("home");
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fastpilot")).configure(move |c| {
@@ -279,8 +304,7 @@ async fn the_dashboard_started_as_fastpilot_alone_may_take_over() {
     });
     let client: Client = ().serve(TokioChildProcess::new(cmd).expect("spawn")).await.expect("initialize");
     let page = format!("file://{ROOT}/examples/demo/login.html");
-    let (ok, out) = call(&client, "run_flow", json!({ "flow": format!("- session: {{ start: shop, platform: web, target: \"{page}\" }}\n") })).await;
-    assert!(ok, "{out}");
+    start_web(&client, "shop", &page).await;
 
     let ui = start_bare_ui(&live);
     let pid = session(&ui, "shop")["pid"].as_u64().expect("pid");
@@ -290,5 +314,5 @@ async fn the_dashboard_started_as_fastpilot_alone_may_take_over() {
     assert_eq!(st, 200, "{out}");
     drop(ui);
     client.cancel().await.expect("shutdown");
-    let _ = std::fs::remove_dir_all(live);
+    let _ = std::fs::remove_dir_all(live.parent().expect("test folder"));
 }
