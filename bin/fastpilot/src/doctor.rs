@@ -290,7 +290,8 @@ pub async fn agent() -> Vec<Check> {
                 // `setup --yes` must not wait for one.
                 None => match crate::run::claude_signed_in().await {
                     Some(false) => check("run", "Claude Code", Status::Warn, format!("{line}: not signed in"))
-                        .hint("sign in once: run `claude auth login` in Terminal, or press Sign in to Claude on the Device page")
+                        // The same command the Chat card's "Sign in to Claude" opens in Terminal.
+                        .hint(format!("sign in once: run `{claude}` in Terminal, or press Sign in to Claude on the Device page"))
                         .screen("Installed, not signed in", Some("fastpilot uses your Claude account to understand what you say. Sign in once."))
                         .action("claude_signin"),
                     _ => check("run", "Claude Code", Status::Ok, line),

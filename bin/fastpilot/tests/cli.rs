@@ -180,7 +180,7 @@ fn a_claude_code_that_is_not_signed_in_needs_a_sign_in() {
     let line = |out: &str| out.lines().find(|l| l.contains("Claude Code ") && !l.contains("registration")).unwrap_or("").to_owned();
     let out = doctor(&[("FAKE_CLAUDE_NOLOGIN", "1")]);
     assert!(line(&out).starts_with("  ! Claude Code") && line(&out).ends_with("9.9.9 (Claude Code, fake): not signed in"), "{out}");
-    assert!(out.contains("→ sign in once: run `claude auth login` in Terminal, or press Sign in to Claude on the Device page"), "{out}");
+    assert!(out.contains(&format!("→ sign in once: run `{fake}` in Terminal, or press Sign in to Claude on the Device page")), "{out}");
     let out = doctor(&[]);
     assert!(line(&out).starts_with("  ✓ Claude Code") && !out.contains("not signed in"), "{out}");
     let out = doctor(&[("FAKE_CLAUDE_AUTH", "unknown")]);
