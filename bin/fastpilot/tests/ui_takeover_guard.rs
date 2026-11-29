@@ -208,3 +208,87 @@ async fn takeover_needs_this_installation_and_can_be_switched_off() {
     off.cancel().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(live);
 }
+
+/// The dashboard as `fastpilot` alone starts it (E1): no `ui` argument, the browser opened by a
+/// stand-in `open` that writes down the page it was given.
+#[cfg(unix)]
+fn start_bare_ui(live: &Path) -> Ui {
+    let bin = live.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let log = live.join("opened.log");
+    for name in ["open", "xdg-open"] {
+        let f = bin.join(name);
+        std::fs::write(&f, format!("#!/bin/sh\necho \"$1\" >> '{}'\n", log.display())).expect("opener");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_fastpilot"))
+        .current_dir(live)
+        .env("HOME", live.join("ui-home"))
+        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()))
+        .env("FASTPILOT_ASSUME_TTY", "1")
+        .env("FASTPILOT_KEYSTORE", "file")
+        .env("FASTPILOT_LIVE_DIR", live)
+        .env("FASTPILOT_CLAUDE", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-claude/claude"))
+        .env_remove("FASTPILOT_LIVE_ANY_PEER")
+        .env_remove("FASTPILOT_CONFIG")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("fastpilot");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let page = loop {
+        if let Some(p) = std::fs::read_to_string(&log).ok().and_then(|t| t.lines().next().map(str::to_owned)) {
+            break p;
+        }
+        assert!(Instant::now() < deadline, "the dashboard did not open");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let html = std::fs::read_to_string(&page).expect("page");
+    let url = html.split("url=").nth(1).and_then(|r| r.split('"').next()).expect("link").to_owned();
+    let rest = url.strip_prefix("http://127.0.0.1:").expect("link").to_owned();
+    let (port, code) = rest.split_once("/?code=").expect("code");
+    let port: u16 = port.parse().expect("port");
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.write_all(format!("GET /?code={code} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).expect("write");
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).expect("read");
+    let cookie = raw.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.trim().to_owned())).and_then(|c| c.split(';').next().map(str::to_owned)).expect("cookie");
+    // The pid `ps` shows has no `ui` argument: this is the case under test.
+    let args = std::process::Command::new("ps").args(["-ww", "-o", "args=", "-p", &child.id().to_string()]).output().expect("ps");
+    assert!(!String::from_utf8_lossy(&args.stdout).contains(" ui"), "{}", String::from_utf8_lossy(&args.stdout));
+    Ui { child, port, cookie }
+}
+
+/// E14 (v0.7.4): the dashboard started as `fastpilot` alone was turned away by the run process'
+/// socket ("only fastpilot ui may use this socket"), so Live showed no Android or iOS screen and
+/// Take over failed. That dashboard is now served like `fastpilot ui`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dashboard_started_as_fastpilot_alone_may_take_over() {
+    if !chrome_available() {
+        return eprintln!("skipping: no Chrome");
+    }
+    let live = std::env::temp_dir().join(format!("fp-take-bare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&live);
+    let (l2, home) = (live.clone(), live.join("home"));
+    std::fs::create_dir_all(&home).expect("home");
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fastpilot")).configure(move |c| {
+        c.arg("mcp").current_dir(ROOT).env("HOME", &home).env("FASTPILOT_LIVE_DIR", &l2).env_remove("FASTPILOT_LIVE_ANY_PEER").env_remove("FASTPILOT_CONFIG").env_remove("FASTPILOT_ALLOW_TAKEOVER");
+    });
+    let client: Client = ().serve(TokioChildProcess::new(cmd).expect("spawn")).await.expect("initialize");
+    let page = format!("file://{ROOT}/examples/demo/login.html");
+    let (ok, out) = call(&client, "run_flow", json!({ "flow": format!("- session: {{ start: shop, platform: web, target: \"{page}\" }}\n") })).await;
+    assert!(ok, "{out}");
+
+    let ui = start_bare_ui(&live);
+    let pid = session(&ui, "shop")["pid"].as_u64().expect("pid");
+    let (st, out) = request(&ui, "POST", "/api/live/control", &json!({ "pid": pid, "session": "shop", "op": "takeover" }).to_string());
+    assert_eq!(st, 200, "{out}");
+    let (st, out) = request(&ui, "POST", "/api/live/control", &json!({ "pid": pid, "session": "shop", "op": "release" }).to_string());
+    assert_eq!(st, 200, "{out}");
+    drop(ui);
+    client.cancel().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(live);
+}
