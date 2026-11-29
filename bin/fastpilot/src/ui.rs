@@ -1619,16 +1619,21 @@ fn no_frame(err: &str, alive: bool) -> NoFrame {
         return NoFrame::Finished;
     }
     if err.starts_with("only fastpilot ui may use this socket") {
-        return NoFrame::Stuck("this dashboard and the test run come from different fastpilot installations. Open the dashboard with the same fastpilot that runs the tests".into());
+        return NoFrame::Stuck("this dashboard and the test use different copies of fastpilot. Open the dashboard with the copy that runs the test".into());
     }
     if err.starts_with("that fastpilot process does not take control") {
-        return NoFrame::Stuck("the fastpilot process that runs this session does not answer. If it is an older version, update fastpilot and run the test again".into());
+        return NoFrame::Stuck("the running test does not answer. Run the test again. If that does not help, update fastpilot".into());
     }
     if err.contains("within 20 seconds") {
-        return NoFrame::Busy("the device sent no picture within 20 seconds. It may be busy".into());
+        return NoFrame::Busy("the device sent no picture within 20 seconds. It may be busy, so try again in a moment".into());
     }
-    let err: String = err.chars().take(200).collect();
-    NoFrame::Busy(format!("the device could not take a screenshot ({err})"))
+    // Masked like every other run-process text, one line, at most 200 characters (Security L29).
+    let err: String = fastpilot_core::redact(err).chars().filter(|c| !c.is_control()).take(200).collect();
+    let err = err.trim();
+    if err.is_empty() {
+        return NoFrame::Busy("the device could not take a screenshot. Try again in a moment".into());
+    }
+    NoFrame::Busy(format!("the device could not take a screenshot ({err}). Try again in a moment"))
 }
 
 /// Whether `session` of process `pid` is still in the live state (a closed session or a stopped
@@ -1676,7 +1681,7 @@ fn device_frames(pid: u32, session: String, fps: u64) -> Response {
                             part.extend_from_slice(format!("\r\n--{BOUNDARY}\r\n").as_bytes());
                             return Some((Ok::<_, std::io::Error>(part), (Some(started), 0, false)));
                         }
-                        _ => NoFrame::Busy("the device sent an empty or broken picture".into()),
+                        _ => NoFrame::Busy("the device sent an empty or broken picture. Try again in a moment".into()),
                     }
                 }
                 Err(e) => no_frame(&e, session_alive(pid, &session)),
@@ -2225,6 +2230,19 @@ mod device_frame_tests {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// Security L29: a quoted device error is masked, kept on one line and capped; an empty one
+    /// drops the parentheses.
+    #[test]
+    fn a_quoted_device_error_is_one_plain_line() {
+        let NoFrame::Busy(t) = no_frame("adb:\r\n--fpframe\x07 failed", true) else { panic!() };
+        assert_eq!(t, "the device could not take a screenshot (adb:--fpframe failed). Try again in a moment");
+        let NoFrame::Busy(t) = no_frame(&"x".repeat(500), true) else { panic!() };
+        assert!(t.contains(&format!("({})", "x".repeat(200))) && !t.contains(&"x".repeat(201)), "{t}");
+        assert_eq!(no_frame(" \n", true), NoFrame::Busy("the device could not take a screenshot. Try again in a moment".into()));
+        assert_eq!(no_frame("session `a` is gone", true), NoFrame::Finished);
+        assert_eq!(no_frame("adb: device offline", false), NoFrame::Finished);
+    }
+
     /// E14 (v0.7.4): when no device picture could come, the stream ended silently and Live showed
     /// only "no picture from this session". The stream now ends with the reason in plain words, a
     /// lasting reason without retries, and an ended session as "This run has finished." (not an
@@ -2241,13 +2259,13 @@ mod device_frame_tests {
             // The run process refuses this dashboard: the reason, at once, asked only once.
             let asked = fake_run(&dir, 4_000_001, true, json!({ "ok": false, "error": "only fastpilot ui may use this socket: start `fastpilot ui` from the same installation" }));
             let body = body_of(4_000_001).await;
-            assert!(body.contains("X-Fastpilot-End: error") && body.contains("different fastpilot installations"), "{body}");
+            assert!(body.contains("X-Fastpilot-End: error") && body.contains("different copies of fastpilot"), "{body}");
             assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "a lasting reason is not retried");
 
             // The device fails to take a screenshot: tried three times, then its error.
             let asked = fake_run(&dir, 4_000_002, true, json!({ "ok": false, "error": "adb: device offline" }));
             let body = body_of(4_000_002).await;
-            assert!(body.contains("X-Fastpilot-End: error") && body.contains("the device could not take a screenshot (adb: device offline)"), "{body}");
+            assert!(body.contains("X-Fastpilot-End: error") && body.contains("the device could not take a screenshot (adb: device offline). Try again in a moment"), "{body}");
             assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
 
             // The session has ended in the run process: finished, not an error.
