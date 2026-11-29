@@ -5,11 +5,22 @@ You say what to check; AI runs it on your own computer, shows you every step liv
 what passed and what failed. Free, open source, no cloud. Payment and delete-account buttons are
 blocked from the start.
 
+New in 0.7.5:
+- **Live shows the Android or iPhone screen again** when you start with just `fastpilot`. In 0.7.4
+  it could say "no picture from this session". Now, if the screen cannot be shown, it says why.
+- **Device** tells you when Claude Code is installed but **not signed in**, with a **Sign in to
+  Claude** button. `fastpilot doctor` says it too.
+- Emulators show **their own names** (and serial) on Device, so two of them are no longer both
+  called "Emulator". `fastpilot demo` uses the device you chose for tests.
+- The iPhone row says **set up iPhone testing first** until the one-time setup is done.
+- `fastpilot demo` opens **Demo shop** first and leaves **My tester** as it was.
+- Counts read right: "1 needs attention", "1 fix can be applied".
+
 New in 0.7.4: **Chat answers with the AI model you chose for each agent** (Claude, or another
 provider), and every agent shows all its tabs from the first start. Since 0.7.2, each agent can use
 its **own AI model**, you can make **reports** of a run to share, and one-time codes are asked once
 while the test waits. fastpilot is **MIT**-licensed. See the
-[release notes](https://github.com/autobot-lab/fastpilot/releases/tag/v0.7.4).
+[release notes](https://github.com/autobot-lab/fastpilot/releases).
 
 <img src="docs/images/11-chat-demo-result.png" width="860" alt="The fastpilot dashboard. On the left, the agent Demo shop. In the chat, the answer to 'run the demo tests': All 3 demo tests passed, with one row per test: Fill in the card form (stops before Pay), Add a product to the cart and Check the login, each Passed.">
 
@@ -84,6 +95,10 @@ For CI, a password can also come from the environment (`export DEMO_PASS=...`).
 
 ### 1. Check your devices: **Device**
 Shows whether Chrome, Android, and iOS are ready, with a ✓ or the reason why not.
+- Each emulator is listed by its name, with its serial in small type. **Use for tests** picks the one
+  your tests use.
+- If Claude Code is installed but not signed in, the row says **Needs sign-in**; click **Sign in to
+  Claude** and sign in once in the Terminal that opens.
 - **Install Chrome**, **Set up an emulator** and **Set up iPhone testing** are **Fix** buttons. Each
   asks you first and says what it will do. They work only from this page, never from Chat.
 - **iPhone** testing needs a one-time setup with your Xcode (about 5 minutes).
@@ -321,7 +336,7 @@ fastpilot doctor
   devices on another computer, known limits
 - [Physical phones](docs/real-devices.md)
 - [Release notes](https://github.com/autobot-lab/fastpilot/releases) (the latest is
-  [0.7.4](https://github.com/autobot-lab/fastpilot/releases/tag/v0.7.4))
+  [0.7.5](https://github.com/autobot-lab/fastpilot/releases/tag/v0.7.5))
 
 ## Contributing
 
