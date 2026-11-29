@@ -172,9 +172,18 @@ pub fn list() -> Vec<Agent> {
 }
 
 /// The app the default agent shows: its own once it has one (an app added from its Chat), else the
-/// app being worked on. Never another agent's app that became the one in use.
+/// app being worked on. Never another agent's app that became the one in use (X6: the demo's).
 fn shown_app(d: &Agent) -> Option<crate::apps::App> {
-    app_of(d).or_else(worked_on)
+    app_of(d).or_else(|| worked_on().filter(|app| !owned_by_another(app)))
+}
+
+/// Another agent than the default one tests `app`.
+fn owned_by_another(app: &crate::apps::App) -> bool {
+    let agents = {
+        let _l = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        read().agents
+    };
+    agents.iter().any(|x| x.id != DEFAULT && app_of(x).is_some_and(|o| o.id == app.id))
 }
 
 /// S4 (v0.7): the app being worked on, which the default agent tests (none while `FASTPILOT_DIR`
@@ -219,34 +228,27 @@ pub fn set_skills_if_empty(agent: &str, skills: Vec<String>) -> Res<bool> {
     write(&s).map(|()| true)
 }
 
-/// E2 (v0.7.2): the agent of the demo app, "Demo shop". The one that already tests it, else the first
-/// agent when nobody has used it yet (a new install: no app, no chat, its built-in name and job),
-/// else a new agent. `fastpilot demo` again finds the same one.
+/// E2 (v0.7.2): the agent of the demo app, "Demo shop": the one that already tests it, else a new
+/// agent, first in the list so the dashboard opens on it. X6 (v0.7.5): "My tester" is never turned
+/// into it (it kept its chats and settings, but took the demo's name or showed the demo as its own).
+/// `fastpilot demo` again finds the same one.
 pub fn demo_agent(app: &str) -> Res<Agent> {
     const NAME: &str = "Demo shop";
     const JOB: &str = "Tests the fastpilot demo shop.";
-    {
-        let _l = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let mut s = read();
-        if let Some(a) = s.agents.iter().find(|x| x.app == app) {
-            return Ok(a.clone());
-        }
-        let built = default_agent();
-        let taken = s.agents.iter().any(|x| x.id != DEFAULT && x.name.eq_ignore_ascii_case(NAME));
-        if let Some(d) = s.agents.iter_mut().find(|x| x.id == DEFAULT && x.app.is_empty() && x.conversations.is_empty() && x.instructions.is_empty() && x.name == built.name && x.job == built.job)
-            && !taken
-        {
-            d.name = NAME.into();
-            d.job = JOB.into();
-            d.app = app.to_owned();
-            let out = d.clone();
-            write(&s)?;
-            return Ok(out);
-        }
+    if let Some(a) = list().into_iter().find(|x| x.id != DEFAULT && x.app == app) {
+        return Ok(a);
     }
     let names = list().into_iter().map(|x| x.name).collect::<Vec<_>>();
     let name = (1..).map(|n| if n == 1 { NAME.to_owned() } else { format!("{NAME} {n}") }).find(|n| !names.iter().any(|x| x.eq_ignore_ascii_case(n))).unwrap_or_else(|| NAME.into());
-    create(Agent { name, job: JOB.into(), app: app.to_owned(), devices: vec!["web".into()], skills: crate::control::GENERAL_QA.iter().map(|x| (*x).to_owned()).collect(), ..Default::default() })
+    let made = create(Agent { name, job: JOB.into(), app: app.to_owned(), devices: vec!["web".into()], skills: crate::control::GENERAL_QA.iter().map(|x| (*x).to_owned()).collect(), ..Default::default() })?;
+    let _l = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut s = read();
+    if let Some(at) = s.agents.iter().position(|x| x.id == made.id) {
+        let a = s.agents.remove(at);
+        s.agents.insert(0, a);
+        write(&s)?;
+    }
+    Ok(made)
 }
 
 /// v0.7.1 FC5: agent `agent` tests app `app` (an app id) from now on: an app added from its Chat.

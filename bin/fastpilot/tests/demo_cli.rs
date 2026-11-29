@@ -185,7 +185,11 @@ async fn demo_opens_the_dashboard_on_the_demo_agent_with_its_tests() {
         let x = demo[0];
         assert_eq!(x["app_line"], "fastpilot demo · Website", "{x}");
         assert_eq!(x["demo"]["tests"], json!(["Add a product to the cart", "Check the login", "Fill in the card form (stops before Pay)"]), "{x}");
-        assert!(!list.iter().any(|y| y["app_line"] == "No app yet"), "nothing says No app yet: {agents}");
+        // X6 (v0.7.5): the demo agent is first; "My tester" keeps its name and does not take the demo.
+        assert_eq!(list.first().map(|y| y["agent"]["id"].clone()), Some(x["agent"]["id"].clone()), "the demo agent is first: {agents}");
+        let mine: Vec<&Value> = list.iter().filter(|y| y["agent"]["id"] == "default").collect();
+        assert_eq!(mine.len(), 1, "{agents}");
+        assert_eq!((mine[0]["agent"]["name"].as_str(), mine[0]["agent"]["job"].as_str(), mine[0]["app_line"].as_str()), (Some("My tester"), Some("Tests this project."), Some("No app yet")), "{agents}");
         assert_eq!((agents["saved_tests"].as_u64(), agents["current_app"].clone()), (Some(3), x["app_id"].clone()), "{agents}");
         let apps = api(d, "/api/apps");
         assert_eq!(apps["apps"].as_array().map(Vec::len), Some(1), "one app: {apps}");
@@ -197,7 +201,7 @@ async fn demo_opens_the_dashboard_on_the_demo_agent_with_its_tests() {
     drop(d);
 
     // The page itself, opened from a new link: the welcome of e2a, with the three tests by name, in
-    // the demo agent's Chat, and no "No app yet".
+    // the demo agent's Chat; "My tester" is still in the list (X6).
     if chrome_available() {
         let d = dashboard(&folder, &tmp, false);
         let viewer = tmp.join("viewer");
@@ -207,10 +211,10 @@ async fn demo_opens_the_dashboard_on_the_demo_agent_with_its_tests() {
             c.arg("mcp").current_dir(ROOT).env("HOME", &v2).env("FASTPILOT_LIVE_DIR", v2.join("live")).env("FASTPILOT_ALLOW_EVAL_SCRIPT", "true").env_remove("FASTPILOT_CONFIG").env_remove("FASTPILOT_BLOCK_ACTIONS");
         });
         let client: Client = ().serve(TokioChildProcess::new(cmd).expect("spawn")).await.expect("initialize");
-        let (ok, out) = call(&client, "run_flow", json!({ "flow": format!("- session: {{ start: viewer, platform: web, target: \"{}\" }}\n- assertVisible: {{ text: \"This is the demo.\", timeout: 15000 }}\n- assertVisible: \"Fill in the card form (stops before Pay)\"\n- assertVisible: \"Add a product to the cart\"\n- assertVisible: \"Check the login\"\n- assertVisible: \"run the demo tests\"\n- assertNotVisible: \"No app yet\"\n- assertNotVisible: \"What should I test?\"\n", d.link) })).await;
+        let (ok, out) = call(&client, "run_flow", json!({ "flow": format!("- session: {{ start: viewer, platform: web, target: \"{}\" }}\n- assertVisible: {{ text: \"This is the demo.\", timeout: 15000 }}\n- assertVisible: \"Fill in the card form (stops before Pay)\"\n- assertVisible: \"Add a product to the cart\"\n- assertVisible: \"Check the login\"\n- assertVisible: \"run the demo tests\"\n- assertVisible: \"My tester\"\n- assertNotVisible: \"What should I test?\"\n", d.link) })).await;
         assert!(ok, "{out}");
         let (ok, out) = call(&client, "run_flow", json!({ "flow": "- evalScript: \"location.hash\"\n", "session": "viewer" })).await;
-        assert!(ok && out.contains("#/agents/default/chat"), "the demo agent's Chat: {out}");
+        assert!(ok && out.contains("#/agents/") && out.contains("/chat") && !out.contains("#/agents/default/"), "the demo agent's Chat: {out}");
         // The practice shop works for the tests: add to the cart; the card form, with Pay never pressed.
         let products = url::Url::from_file_path(folder.join("demo/products.html")).expect("url");
         let checkout = url::Url::from_file_path(folder.join("demo/checkout.html")).expect("url");
