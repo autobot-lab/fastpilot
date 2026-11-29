@@ -293,6 +293,11 @@ async fn the_demo_shop_is_mapped_read_only_with_its_tests() {
     assert!(ok, "{out}");
     let typed = eval(&client, "document.querySelector('textarea').value").await;
     assert!(typed.starts_with("Make a test for the") && typed.contains("Demo shop"), "{typed}");
+    // F1 (v0.7.5): the request goes to the agent that tests the mapped app, never to "My tester"
+    // (`#/agents/default/…`, "No app yet"), also when the Map was opened from its own page.
+    let at = eval(&client, "location.hash").await;
+    let at = at.trim_matches('"');
+    assert!(at.starts_with("#/agents/") && at.ends_with("/chat") && !at.starts_with("#/agents/default/"), "{at}");
     let _ = client.cancel().await;
     drop(ui);
     let _ = std::fs::remove_dir_all(&home);

@@ -69,7 +69,7 @@ function place(location) {
 function makeTest(s) {
   const m = data.map;
   chatPrefill = `Make a test for the "${s.title}" screen of ${m.name || m.target} (${m.platform}, ${place(s.location)}). Open it the way the app map found it${s.path && s.path.length ? `: ${s.path.map((p) => p.name).join(" › ")}` : ""}.`;
-  location.hash = "#/agents/default/chat";
+  location.hash = `#/agents/${Shell.appAgent()}/chat`;
 }
 
 // ---- S1 (v0.7): Map in one click (seamless-v13 s1b) ----
