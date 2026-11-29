@@ -348,5 +348,15 @@ window.Shell = {
   closeDrawer,
   // E10 (e10b–e10d): the one button on an agent's empty Schedules, History and Memory.
   toChat: () => ({ label: "Make a test in Chat", icon: "chat", onclick: () => { location.hash = `#/agents/${agentId()}/chat`; } }),
+  // F1 (v0.7.5): the agent that tests the app in use (the Map's app): the open agent when it does,
+  // else the one whose app it is ("Demo shop", not "My tester").
+  appAgent: () => {
+    const list = (data && data.agents) || [];
+    const app = data && data.current_app;
+    const open = byId(agentId());
+    if (!app || (open && open.app_id === app)) return agentId();
+    const owner = list.find((x) => x.app_id === app);
+    return owner ? owner.agent.id : agentId();
+  },
 };
 })();

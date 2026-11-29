@@ -71,7 +71,8 @@ function rowAction(t) {
 // written and the person presses Send.
 function askChat(text) {
   chatPrefill = text;
-  location.hash = "#/agents/default/chat";
+  // F1 (v0.7.5): the Chat of the agent that tests this app, not always "My tester".
+  location.hash = `#/agents/${Shell.appAgent()}/chat`;
 }
 
 function doctorPanel(t) {
@@ -306,7 +307,7 @@ function pageNotes() {
       })]))
     : h("div", { class: "grp" }, h("div", { class: "empty" }, h("b", {}, "No notes yet"),
       h("span", {}, "Just say it in Chat, for example \"staging is https://staging.shop.example\". fastpilot asks \"Remember this?\", and one click keeps it."),
-      h("a", { class: "btn p", href: "#/agents/default/chat" }, "Open Chat")));
+      h("a", { class: "btn p", href: `#/agents/${Shell.appAgent()}/chat` }, "Open Chat")));
   // UXA8: notes come from Chat ("Remember this?"), or typed here by the person (FC4b: visible).
   const more = UI.section("Type a note yourself", notesPanel());
   const side = h("div", { class: "mem-side" },
