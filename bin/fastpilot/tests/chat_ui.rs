@@ -200,7 +200,7 @@ fn chat_runs_checks_and_changes_only_what_the_user_clicks() {
     // S5 (v0.4): the bot knows the skill library (index here; each skill through the docs tool).
     assert!(sys.contains("- regression: ") && sys.contains("docs(topic: \"skill/<name>\")"), "skill index in the system prompt");
     let second = calls[1]["argv"].to_string();
-    assert!(second.contains("\"--resume\",\"fake-chat-1\""), "{second}");
+    assert!(second.contains("\"--resume\",\"00000000-0000-4000-8000-00000000f001\""), "{second}");
 
     // Already so: no card to click (was: `allow_eval_script 0 → false`).
     std::fs::write(home.join(".fastpilot/config.toml"), format!("{}allow_eval_script = false\n", config(&home))).expect("config");
@@ -1879,9 +1879,12 @@ fn a_chat_first_apps_schedule_uses_its_password_on_run_now_and_on_its_timer() {
     let (st, body) = post("/api/chat", json!({ "message": format!("add the app file://{target} please") }));
     assert_eq!(st, 200, "{body}");
     wait_idle(&ui);
-    assert!(dash.join(".fastpilot").is_dir(), "Chat's history is kept in the dashboard's folder");
-    std::fs::create_dir_all(dash.join("tests")).expect("tests");
-    std::fs::write(dash.join("tests/login.md"), format!("# Login\nplatform: web\ntarget: file://{target}\n- Sign in with a@b.com / ${{DEMO_PASS}} and tap \"Masuk\"\n- Check that \"Budi\" is visible\n")).expect("test");
+    // F3 (v0.7.5): Chat works in the app's folder; the folder it was started in stays as it was.
+    assert!(!dash.join(".fastpilot").exists(), "nothing of Chat's in the start folder");
+    let app = serde_json::from_str::<Value>(&request(ui.port, "GET", "/api/apps", &ui.cookie, "", false).1).expect("apps")["current"].as_str().unwrap_or("").to_owned();
+    let tests = home.join("fastpilot/apps").join(&app).join("tests");
+    std::fs::create_dir_all(&tests).expect("tests");
+    std::fs::write(tests.join("login.md"), format!("# Login\nplatform: web\ntarget: file://{target}\n- Sign in with a@b.com / ${{DEMO_PASS}} and tap \"Masuk\"\n- Check that \"Budi\" is visible\n")).expect("test");
     let out = fp(&["secret", "set", "DEMO_PASS"], &dash, "f1b-pass-7\n");
     assert!(out.contains("Saved password DEMO_PASS for"), "{out}");
 
@@ -1907,7 +1910,11 @@ fn a_chat_first_apps_schedule_uses_its_password_on_run_now_and_on_its_timer() {
     assert!(out.contains("1 tests: 1 passed") && !out.contains("needs the secret"), "{out}");
     assert_eq!(store()["last"][&id]["passed"], true);
 
-    // Made from a terminal (no dashboard key): no app, so no app's passwords; nor a terminal run.
+    // Made from a terminal (no dashboard key) in a project no app owns (`fastpilot init` there): no
+    // app, so no app's passwords; nor a terminal run there.
+    std::fs::create_dir_all(dash.join("tests")).expect("tests");
+    std::fs::copy(tests.join("login.md"), dash.join("tests/login.md")).expect("test");
+    std::fs::write(dash.join(".mcp.json"), r#"{"mcpServers":{"fastpilot":{"command":"fastpilot","args":["mcp"]}}}"#).expect("init");
     let out = fp(&["schedule", "add", "--every-2h"], &dash, "");
     let other = store()["schedules"].as_array().expect("schedules").iter().find(|s| s["id"] != id.as_str()).cloned().unwrap_or_else(|| panic!("{out}"));
     assert!(other["app"].is_null(), "{other}");
@@ -1922,7 +1929,8 @@ fn a_chat_first_apps_schedule_uses_its_password_on_run_now_and_on_its_timer() {
 /// a saved test with the app's password and one with a one-time code, "run the … test": the run uses
 /// the app's password and asks for the code once. Chat keeps its history in that folder's
 /// `.fastpilot`, which made it look like a project, so the runs had no app ("needs the secret …, and
-/// it is not set", "no app is in use"). A run from a terminal there still gets no app's passwords.
+/// it is not set", "no app is in use"). Since F3 (v0.7.5) Chat works in the app's folder and the
+/// start folder stays as it was. A run from a terminal in a project no app owns gets no passwords.
 #[test]
 fn a_chat_first_app_runs_its_tests_with_its_password_and_asks_its_code_once() {
     if !chrome_available() {
@@ -1970,15 +1978,17 @@ fn a_chat_first_app_runs_its_tests_with_its_password_and_asks_its_code_once() {
         }
     };
 
-    // 1. The app, from Chat; the dashboard stays in its folder, where Chat keeps its history.
+    // 1. The app, from Chat; Chat works in its folder (F3: nothing of Chat's in the start folder).
     let bot = say(&format!("add the app file://{target} please"));
     assert_eq!((bot["proposals"][0]["kind"].as_str(), bot["proposals"][0]["status"].as_str()), (Some("app"), Some("applied")), "{bot}");
-    assert!(dash.join(".fastpilot").is_dir(), "Chat's history is kept in the dashboard's folder");
+    assert!(!dash.join(".fastpilot").exists(), "nothing of Chat's in the start folder");
+    let app = serde_json::from_str::<Value>(&request(ui.port, "GET", "/api/apps", &ui.cookie, "", false).1).expect("apps")["current"].as_str().unwrap_or("").to_owned();
+    let tests = home.join("fastpilot/apps").join(&app).join("tests");
     // 2. Two saved tests there, and the app's password.
-    std::fs::create_dir_all(dash.join("tests")).expect("tests");
+    std::fs::create_dir_all(&tests).expect("tests");
     let test = |title: &str, steps: &str| format!("# {title}\nplatform: web\ntarget: file://{target}\n{steps}");
-    std::fs::write(dash.join("tests/login.md"), test("Login", "- Sign in with a@b.com / ${DEMO_PASS} and tap \"Masuk\"\n- Check that \"Budi\" is visible\n")).expect("test");
-    std::fs::write(dash.join("tests/code.md"), test("Code", "- Type the code sent to the phone, ${MOTMAINA_OTP}, into Code\n- Check that \"code accepted\" is visible\n")).expect("test");
+    std::fs::write(tests.join("login.md"), test("Login", "- Sign in with a@b.com / ${DEMO_PASS} and tap \"Masuk\"\n- Check that \"Budi\" is visible\n")).expect("test");
+    std::fs::write(tests.join("code.md"), test("Code", "- Type the code sent to the phone, ${MOTMAINA_OTP}, into Code\n- Check that \"code accepted\" is visible\n")).expect("test");
     let out = fp(&["secret", "set", "DEMO_PASS"], &[], "f1-pass-9\n");
     assert!(out.contains("Saved password DEMO_PASS for"), "{out}");
 
@@ -2006,12 +2016,20 @@ fn a_chat_first_app_runs_its_tests_with_its_password_and_asks_its_code_once() {
     let log = ran("code");
     assert!(log.contains("1 tests: 1 passed") && !log.contains("no app is in use"), "{log}");
 
-    // A run from a terminal in this folder (no dashboard key, or a wrong one): no app's passwords.
+    // A run from a terminal (no dashboard key, or a wrong one) in a project no app owns (`fastpilot
+    // init` there): no app's passwords.
+    std::fs::create_dir_all(dash.join("tests")).expect("tests");
+    std::fs::copy(tests.join("login.md"), dash.join("tests/login.md")).expect("test");
+    std::fs::write(dash.join(".mcp.json"), r#"{"mcpServers":{"fastpilot":{"command":"fastpilot","args":["mcp"]}}}"#).expect("init");
     let setup = "could not run [setup]: Could not run: needs the secret DEMO_PASS, and it is not set.";
     assert!(fp(&["run", "tests/login.md"], &[], "").contains(setup));
     let wrong = "0123456789abcdef0123456789abcdef";
-    let app = serde_json::from_str::<Value>(&request(ui.port, "GET", "/api/apps", &ui.cookie, "", false).1).expect("apps")["current"].as_str().unwrap_or("").to_owned();
     assert!(fp(&["run", "tests/login.md"], &[("FASTPILOT_APP", app.as_str()), ("FASTPILOT_APP_KEY", wrong)], "").contains(setup));
+    // F3 (#290 L31): a folder with only Chat history (no project since F3) is just as strict.
+    std::fs::remove_file(dash.join(".mcp.json")).expect("init");
+    std::fs::create_dir_all(dash.join(".fastpilot/history/chats")).expect("chats");
+    std::fs::write(dash.join(".fastpilot/history/chats/1.json"), r#"{"id":"1","messages":[]}"#).expect("chat");
+    assert!(fp(&["run", "tests/login.md"], &[], "").contains(setup));
     drop(ui);
     let _ = std::fs::remove_dir_all(home);
 }

@@ -225,7 +225,55 @@ pub fn is_project(dir: &Path) -> bool {
         return false;
     }
     // A real folder, not a link to somewhere else (Security, #183 L3).
-    dir.join(".fastpilot").symlink_metadata().is_ok_and(|m| m.is_dir()) || std::fs::read_to_string(dir.join(".mcp.json")).is_ok_and(|t| t.contains("\"fastpilot\""))
+    (has_own(dir) && !only_chats(&dir.join(".fastpilot"))) || std::fs::read_to_string(dir.join(".mcp.json")).is_ok_and(|t| t.contains("\"fastpilot\""))
+}
+
+/// A real `.fastpilot` folder in `dir`, not a link.
+fn has_own(dir: &Path) -> bool {
+    dir.join(".fastpilot").symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+/// F3 (v0.7.5): what the dashboard alone keeps in the folder it works in: Chat history (and the
+/// History page's setting) under the `.gitignore` fastpilot puts there. That makes no project.
+fn only_chats(own: &Path) -> bool {
+    let names = |d: &Path| std::fs::read_dir(d).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>());
+    let (Ok(top), Ok(history)) = (names(own), names(&own.join("history"))) else { return false };
+    top.iter().all(|n| n == ".gitignore" || n == "history") && history.iter().all(|n| n == "chats" || n == "settings.json")
+}
+
+/// F3 (v0.7.5): Chat history an older fastpilot kept in the folder the dashboard was started in
+/// (not an app's, not a project) moves to the app's folder, where the dashboard now works, so it
+/// stays listed. Only real folders and files; a chat the app already has stays where it was.
+fn move_chats(from: &Path, app: &App) {
+    let own = from.join(".fastpilot");
+    let chats = own.join("history").join("chats");
+    let real = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
+    // Nor through a link in the app's `.fastpilot` (a cloned repo's, #183 L3, #290 L30).
+    let into = app.dir().join(".fastpilot");
+    let to = into.join("history").join("chats");
+    let none_or_real = |p: &Path| p.symlink_metadata().map_or(true, |m| m.is_dir());
+    if !only_chats(&own) || ![&own, &own.join("history"), &chats].iter().all(|d| real(d)) || ![&into, &into.join("history"), &to].iter().all(|d| none_or_real(d)) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(&chats) else { return };
+    let mut moved = false;
+    for e in rd.flatten() {
+        let (file, there) = (e.path(), to.join(e.file_name()));
+        if !e.file_type().is_ok_and(|t| t.is_file()) || file.extension().is_none_or(|x| x != "json") || there.symlink_metadata().is_ok() || crate::filestore::ensure_dir(&to, true).is_err() {
+            continue;
+        }
+        moved |= std::fs::rename(&file, &there).or_else(|_| std::fs::copy(&file, &there).and_then(|_| std::fs::remove_file(&file))).is_ok();
+    }
+    // Kept out of git in the app's folder too (a Repo app's is a code folder).
+    if moved && is_here(app) {
+        fastpilot_core::config::keep_out_of_git();
+    }
+}
+
+/// Whether this process works in `app`'s folder now.
+pub fn is_here(app: &App) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    std::env::current_dir().ok().and_then(|d| real(&d)).is_some_and(|d| Some(d) == real(&app.dir()))
 }
 
 /// The app for a project folder, added as a Repo app (named after the folder) if it is not listed
@@ -309,6 +357,10 @@ pub fn enter(make_current: bool) -> Option<App> {
     }
     let app = current()?;
     go(&app);
+    // Not from HOME: its `.fastpilot` is fastpilot's own settings.
+    if make_current && std::env::var_os("HOME").is_none_or(|h| std::fs::canonicalize(h).ok() != std::fs::canonicalize(&here).ok()) {
+        move_chats(&here, &app);
+    }
     Some(app)
 }
 
@@ -318,7 +370,7 @@ pub fn enter(make_current: bool) -> Option<App> {
 /// `fastpilot ui` was started in keeps Chat's history in `.fastpilot`, so it looks like a project).
 pub fn scope_here() {
     let here = std::env::current_dir().ok();
-    let app = here.as_deref().and_then(app_at).or_else(|| if here.as_deref().is_some_and(is_project) { named() } else { current() });
+    let app = here.as_deref().and_then(app_at).or_else(|| if here.as_deref().is_some_and(|h| is_project(h) || has_own(h)) { named() } else { current() });
     set_scope(app.as_ref());
 }
 
@@ -555,6 +607,27 @@ mod tests {
         assert_eq!(web("file:///Users/me/my%20demo/login.html"), "My demo");
         let phone = |a: &str| name_from(&Targets { android: Some(a.into()), ..Default::default() });
         assert_eq!((phone("com.shop.app"), phone("com.fastpilot.demo")), ("Shop".into(), "Demo".into()));
+    }
+
+    /// F3 (v0.7.5): Chat history alone makes no project; anything a test, a run or `init` leaves does.
+    #[test]
+    fn chat_history_alone_makes_no_project() {
+        let d = std::env::temp_dir().join(format!("fp-apps-f3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".fastpilot/history/chats")).expect("chats");
+        std::fs::write(d.join(".fastpilot/.gitignore"), "*\n").expect("ignore");
+        std::fs::write(d.join(".fastpilot/history/settings.json"), "{}").expect("settings");
+        assert!(!is_project(&d), "Chat history and the History setting only");
+        std::fs::create_dir_all(d.join(".fastpilot/history/suites")).expect("suites");
+        assert!(is_project(&d), "a run's history");
+        std::fs::remove_dir(d.join(".fastpilot/history/suites")).expect("suites");
+        std::fs::create_dir_all(d.join(".fastpilot/states")).expect("states");
+        assert!(is_project(&d), "a saved login");
+        std::fs::remove_dir(d.join(".fastpilot/states")).expect("states");
+        assert!(!is_project(&d));
+        std::fs::write(d.join(".mcp.json"), r#"{"mcpServers":{"fastpilot":{}}}"#).expect("mcp");
+        assert!(is_project(&d), "`fastpilot init`");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
