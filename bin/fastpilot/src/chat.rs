@@ -454,7 +454,9 @@ fn chat_app(key: &str) -> Option<String> {
 /// no map is being made): never under a running answer (Security #183 L2, #217 L4). Call with the
 /// slots locked. Whether the dashboard is in `app` now.
 fn move_to(s: &Slots, app: &str) -> bool {
-    if crate::apps::current().is_some_and(|c| c.id == app) {
+    // F3 (v0.7.5): in use is not enough: another fastpilot (`fastpilot demo`) may have chosen it
+    // while the dashboard stayed in the folder it was started in.
+    if crate::apps::current().is_some_and(|c| c.id == app && (std::env::var_os("FASTPILOT_DIR").is_some() || crate::apps::is_here(&c))) {
         return true;
     }
     if s.running > 0 || crate::map::is_mapping() {

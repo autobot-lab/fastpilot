@@ -295,6 +295,79 @@ fn the_demo_tests_run_from_chat_all_pass_and_chat_says_so() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// F3 (FastTest v0.7.5, also in v0.7.4): the dashboard started in a folder that is neither the
+/// app's nor HOME, then `fastpilot demo`, then one message in Demo shop's Chat: "run the demo tests"
+/// found no saved tests. Chat's history went to `<start folder>/.fastpilot`, which made that folder
+/// look like a project, so nothing moved into the demo folder. Now Chat works in the demo folder,
+/// the start folder stays a plain folder (a restart there keeps the demo), and a chat an older
+/// version left there moves to the app, still listed.
+#[test]
+fn chat_never_makes_the_start_folder_a_project() {
+    if !chrome_available() {
+        return eprintln!("skipping: no Chrome");
+    }
+    let tmp = std::env::temp_dir().join(format!("fp-demo-f3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let work = tmp.join("work");
+    std::fs::create_dir_all(&work).expect("tmp");
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-claude-chat/claude");
+    let env = [("FASTPILOT_CLAUDE", fake), ("FAKE_CHAT_DELAY_MS", "0"), ("FAKE_CHAT_NO_RUN", "1"), ("FASTPILOT_ADB_SERVER", "127.0.0.1:1")];
+    let d = dashboard_with(&work, &tmp, true, &env);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fastpilot"))
+        .arg("demo")
+        .current_dir(&tmp)
+        .env("HOME", &tmp)
+        .env_remove("FASTPILOT_CONFIG")
+        .env_remove("FASTPILOT_DIR")
+        .env_remove("FASTPILOT_VARS")
+        .env_remove("DEMO_PASS")
+        .env("FASTPILOT_KEYSTORE", "file")
+        .env("FASTPILOT_ADB_SERVER", "127.0.0.1:1")
+        .output()
+        .expect("demo");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let agents = api(&d, "/api/agents");
+    let shop = agents["agents"].as_array().and_then(|l| l.iter().find(|x| x["agent"]["name"] == "Demo shop")).map(|x| x["agent"]["id"].as_str().unwrap_or("").to_owned()).unwrap_or_else(|| panic!("{agents}"));
+    // Waits for bot message number `n` (counting from 1) of the chat, with no answer running.
+    let bot = |chat: &str, n: usize| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(240);
+        loop {
+            let v = api(&d, &format!("/api/chat?agent={shop}&chat={chat}"));
+            let said: Vec<String> = v["messages"].as_array().into_iter().flatten().filter(|m| m["role"] == "bot" && m["done"] == true).map(|m| m["text"].as_str().unwrap_or("").to_owned()).collect();
+            assert!(!v.to_string().contains("\"status\":\"failed\""), "a card failed: {v}");
+            if v["busy"] == false && v["running"] == false && said.len() >= n {
+                return said[n - 1].clone();
+            }
+            assert!(std::time::Instant::now() < end, "no answer {n} in Chat: {v}");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    };
+    let chat = post(&d, "/api/chat", &json!({ "agent": shop, "message": "hello" }))["chat"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(bot(&chat, 1), "Halo! Mau tes apa?");
+    post(&d, "/api/chat", &json!({ "agent": shop, "chat": chat, "message": "run the demo tests" }));
+    let answer = bot(&chat, 3);
+    assert!(answer.starts_with("**All 3 demo tests passed.**"), "{answer}");
+    assert!(!work.join(".fastpilot").exists() && !work.join("tests").exists(), "the start folder stays as it was");
+    assert!(tmp.join("fastpilot-demo/.fastpilot/history/chats").join(format!("{chat}.json")).is_file(), "the chat is kept with the demo");
+    drop(d);
+
+    // The same chat where v0.7.4 kept it, in the start folder: after a restart there, the demo is
+    // still the app in use, no app is made of the start folder, and the chat moved to the demo,
+    // still in Demo shop's list.
+    let file = format!("{chat}.json");
+    let (kept, older) = (tmp.join("fastpilot-demo/.fastpilot/history/chats"), work.join(".fastpilot/history/chats"));
+    std::fs::create_dir_all(&older).expect("older");
+    std::fs::rename(kept.join(&file), older.join(&file)).expect("as v0.7.4 kept it");
+    let d = dashboard_with(&work, &tmp, true, &env);
+    let apps = api(&d, "/api/apps");
+    assert_eq!(apps["apps"].as_array().map(|a| a.iter().map(|x| x["name"].clone()).collect::<Vec<_>>()), Some(vec![json!("fastpilot demo")]), "{apps}");
+    let listed = api(&d, &format!("/api/chats?agent={shop}"));
+    assert_eq!(listed["chats"].as_array().map(|c| c.iter().map(|x| (x["id"].clone(), x["title"].clone())).collect::<Vec<_>>()), Some(vec![(json!(chat), json!("hello"))]), "{listed}");
+    assert!(kept.join(&file).is_file() && !older.join(&file).exists(), "moved, not copied");
+    drop(d);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// D3 (v9 G7): the demo ends by offering the dashboard for the demo folder. Outside a terminal, a
 /// line says how; in a terminal, "n" leaves it for later and Enter starts it there.
 #[test]
