@@ -1,3 +1,22 @@
+## What's new in 0.7.5
+
+Live and Device are more honest, and Chat keeps finding your saved tests.
+
+- **Live shows the Android or iPhone screen again** when you start with just `fastpilot`. In 0.7.4 it could say "no picture from this session". Now, if the screen cannot be shown, it says why.
+- **Device** tells you when Claude Code is installed but **not signed in**, with a **Sign in to Claude** button. `fastpilot doctor` says it too.
+- Emulators show **their own names** (and serial) on Device, so two of them are no longer both called "Emulator". `fastpilot demo` uses the device you chose for tests.
+- The iPhone row says **set up iPhone testing first** until the one-time setup is done.
+- `fastpilot demo` opens **Demo shop** first and leaves **My tester** as it was.
+- Chat keeps finding your saved tests when you start `fastpilot` in another folder. Before, after your first message, "run the demo tests" could say there were no saved tests. Chat history from older versions moves into the app's folder.
+- Counts read right: "1 needs attention", "1 fix can be applied".
+
+### Safety
+- Chat resumes a Claude conversation only when its session id has the normal format (a UUID). Anything else starts a new conversation, so a planted history file cannot pass extra options to Claude Code.
+
+### Known limits
+- Small known issues are planned for 0.7.6, for example an empty message box when "Make a test" opens a Chat that already has a conversation.
+- The known limits of 0.7.4, 0.7.3 and 0.7.2 still apply.
+
 ## What's new in 0.7.4
 
 Chat now follows the model you chose for each agent.
