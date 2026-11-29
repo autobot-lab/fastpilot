@@ -14,6 +14,9 @@ New in 0.7.5:
   called "Emulator". `fastpilot demo` uses the device you chose for tests.
 - The iPhone row says **set up iPhone testing first** until the one-time setup is done.
 - `fastpilot demo` opens **Demo shop** first and leaves **My tester** as it was.
+- Chat keeps finding your saved tests when you start `fastpilot` in another folder. Before, after
+  your first message, "run the demo tests" could say there were no saved tests. Chat history from
+  older versions moves into the app's folder.
 - Counts read right: "1 needs attention", "1 fix can be applied".
 
 New in 0.7.4: **Chat answers with the AI model you chose for each agent** (Claude, or another
@@ -26,7 +29,7 @@ while the test waits. fastpilot is **MIT**-licensed. See the
 
 <img src="docs/images/demo.gif" width="860" alt="A 50-second tour of fastpilot: run the demo tests from Chat, watch the steps on Live, see the answer, pick the AI on the Model tab, make a report, turn on a one-click schedule, and rename an app with Undo.">
 
-*A 50-second tour, sped up where the AI is working. It was recorded from the code of 0.7.4, with fastpilot's own demo and Claude as the AI.*
+*A 51-second tour, sped up where the AI is working. It was recorded from the code of 0.7.5, with fastpilot's own demo and Claude as the AI.*
 
 ## Start in 2 steps
 
