@@ -104,6 +104,8 @@ Shows whether Chrome, Android, and iOS are ready, with a ✓ or the reason why n
 - **iPhone** testing needs a one-time setup with your Xcode (about 5 minutes).
 - Only web? Chrome is enough.
 
+<img src="docs/images/18-device.png" width="860" alt="The Device page: Web Chrome is Ready. Under Android emulator, two emulators are listed by name with their serial in small type: Small Phone API 29 (emulator-5554, in use) and Small Phone API 35 (emulator-5556, running, with a Use for tests button). Under iPhone simulator, iPhone 16 is in use and other simulators have Use for tests buttons.">
+
 ### 2. AI model and passwords: **Settings**
 - **AI model:** Claude Code is used by default, with your own sign-in and no API key. Under
   **Providers** you can add OpenAI, OpenRouter, Groq, Ollama (runs on this Mac, no key) or any
@@ -178,6 +180,8 @@ yourself, then hand it back to the AI. Several agents can run at the same time; 
 test at a time and the others wait their turn. Tests started by hand or by a schedule show up here too.
 
 <img src="docs/images/12-live.png" width="860" alt="The Live page: a demo test is open in Chrome on the Checkout page, with Enlarge and Take over buttons. All 5 steps are ticked and the card says Done, 5/5 passed.">
+
+<img src="docs/images/19-live-android.png" width="860" alt="The Live page on an Android emulator: the phone screen of the demo app shows the Login form, the card says Done, 3/3 passed, with Enlarge and Take over buttons, and the three steps are ticked below.">
 
 ### 6. Run it automatically: **Schedules**
 - **One click:** three buttons run all of the app's tests by themselves: **Every 2 hours (8–20)**,
