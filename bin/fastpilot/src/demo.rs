@@ -65,9 +65,10 @@ const APP: &str = "com.fastpilot.demo";
 /// The public demo password of the demo pages and app (not a secret).
 pub const DEMO_PASS: &str = "rahasia123";
 
-/// "Android emulator (emulator-5556), Android phone (physical) (R58M…)" (QA B9: raw ids only).
+/// "Pixel 8 · API 35 (emulator-5556), Android phone (physical) (R58M…)": named as on the Device page
+/// (QA B9: never raw ids only; X2: never just "Emulator" twice).
 fn labelled(serials: &[String]) -> String {
-    serials.iter().map(|s| format!("{} ({s})", fastpilot_core::DeviceKind::of_android_serial(s).label())).collect::<Vec<_>>().join(", ")
+    crate::fix::android_labels(serials).join(", ")
 }
 
 /// A test case as written to the demo folder: pages are under `demo/`.
@@ -327,14 +328,25 @@ async fn install_android(asked: bool, device: Option<&str>) -> Option<bool> {
         Ok((attached, _)) => attached.into_iter().filter(|(_, st)| st == "device").map(|(s, _)| s).collect(),
         Err(_) => Vec::new(),
     };
+    // X2: `--device`, else the device tests use (picked on the Device page, else the first
+    // running one, as the Device page says), else `ANDROID_SERIAL`.
     let wanted = device
         .map(str::to_owned)
-        .or_else(|| ["FASTPILOT_ANDROID_SERIAL", "ANDROID_SERIAL"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())));
+        .or_else(|| std::env::var("FASTPILOT_ANDROID_SERIAL").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| fastpilot_core::config::var("FASTPILOT_ANDROID_SERIAL").ok().filter(|v| !v.trim().is_empty() && serials.contains(v)))
+        .or_else(|| std::env::var("ANDROID_SERIAL").ok().filter(|v| !v.is_empty()))
+        .or_else(|| crate::fix::android_in_use(&serials));
     if !asked {
-        if serials.is_empty() {
-            println!("\nAndroid (skipped: no device)\n  start an emulator, then: fastpilot demo --android\n  → installs the demo app built into fastpilot");
-        } else {
-            println!("\nAndroid: connected: {}\n  install the demo app: fastpilot demo --android", labelled(&serials));
+        match wanted.as_ref().filter(|w| serials.contains(w)) {
+            None if serials.is_empty() => println!("\nAndroid (skipped: no device)\n  start an emulator, then: fastpilot demo --android\n  → installs the demo app built into fastpilot"),
+            None => println!("\nAndroid: connected: {}\n  install the demo app: fastpilot demo --android --device <serial>", labelled(&serials)),
+            Some(w) => {
+                let others: Vec<String> = serials.iter().filter(|s| *s != w).cloned().collect();
+                println!("\nAndroid: tests use {}\n  install the demo app on it: fastpilot demo --android", labelled(std::slice::from_ref(w)));
+                if !others.is_empty() {
+                    println!("  also running: {} (pick one with --device <serial>)", labelled(&others));
+                }
+            }
         }
         return None;
     }
@@ -344,14 +356,9 @@ async fn install_android(asked: bool, device: Option<&str>) -> Option<bool> {
             println!("\nAndroid (skipped: device {w} is not connected)");
             return None;
         }
-        (None, []) => {
+        (None, _) => {
             println!("\nAndroid (skipped: no device)\n  start an emulator, then run again: fastpilot demo --android");
             return None;
-        }
-        (None, [one]) => one.clone(),
-        (None, many) => {
-            println!("\nAndroid: {} devices ({}); pick one: fastpilot demo --android --device <serial>", many.len(), labelled(many));
-            return Some(false);
         }
     };
     if APK.is_empty() {

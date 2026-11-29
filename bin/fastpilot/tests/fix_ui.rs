@@ -408,7 +408,7 @@ fn the_device_page_has_one_line_per_kind_and_asks_once() {
     let a = line(&v, "android");
     assert_eq!((a["name"].as_str(), a["ready"].as_bool(), a["detail"].as_str()), (Some("Android emulator"), Some(false), Some("No emulator running")), "{a}");
     assert_eq!((a["button"].as_str(), a["start"]["avd"].as_str()), (Some("Start the Android emulator"), Some("Pixel_User")), "{a}");
-    assert!(a["choices"].as_array().is_some_and(|c| c.iter().any(|x| x["name"] == "Pixel_User" && x["act"] == "start")), "the list is behind Change: {a}");
+    assert!(a["choices"].as_array().is_some_and(|c| c.iter().any(|x| x["name"] == "Pixel User" && x["act"] == "start")), "the list is behind Change: {a}");
     if cfg!(target_os = "macos") {
         let i = line(&v, "ios");
         assert_eq!((i["name"].as_str(), i["ready"].as_bool(), i["detail"].as_str()), (Some("iPhone simulator"), Some(true), Some("iPhone 16 · in use")), "{i}");
@@ -439,13 +439,62 @@ fn the_device_page_has_one_line_per_kind_and_asks_once() {
     let v = wait_job(&ui, &own, |j| j["state"] != "running");
     assert_eq!(v["job"]["state"], "done", "{v}");
     let a = line(&get(), "android");
-    assert_eq!((a["ready"].as_bool(), a["detail"].as_str()), (Some(true), Some("Pixel_User · in use")), "named from its own process, not by asking it: {a}");
-    assert!(a["choices"].as_array().is_some_and(|c| c.iter().any(|x| x["name"] == "Pixel_User" && x["note"] == "in use")), "{a}");
+    assert_eq!((a["ready"].as_bool(), a["detail"].as_str()), (Some(true), Some("Pixel User · in use")), "named from its own process, not by asking it: {a}");
+    assert!(a["choices"].as_array().is_some_and(|c| c.iter().any(|x| x["name"] == "Pixel User" && x["note"] == "in use" && x["serial"].as_str().is_some_and(|s| s.starts_with("emulator-") && s != "emulator-5554"))), "{a}");
     let calls = std::fs::read_to_string(sdk.join("calls.log")).expect("calls");
     assert!(!calls.contains("emulator-5554") && !calls.contains("-port 5554"), "emulator-5554 is never contacted: {calls}");
     let cfg = std::fs::read_to_string(home.join(".fastpilot/config.toml")).expect("config");
     assert!(cfg.contains("android_avd = \"Pixel_User\""), "the emulator a test starts next time: {cfg}");
     let _ = std::process::Command::new("pkill").args(["-f", &format!("{}/emulator/emulator", sdk.display())]).status();
     drop(ui);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// X2 (v0.7.4): two running emulators were both shown as just "Emulator" (one "in use", one
+/// "running"), so the person could not tell which one "Use for tests" meant. Each is named from its
+/// own process and settings file ("Pixel 8 · API 35"), with its serial in small text; one that
+/// cannot be named is still "Emulator" with its serial. Stand-in SDK: emulator-5554 is never
+/// contacted.
+#[test]
+fn two_running_emulators_are_told_apart() {
+    let home = std::env::temp_dir().join(format!("fp-fix-x2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let sdk = home.join("sdk");
+    fake_sdk(&sdk);
+    std::fs::write(sdk.join("user-avd"), "").expect("an installed emulator");
+    let avd = home.join(".android/avd/Pixel_User.avd");
+    std::fs::create_dir_all(&avd).expect("avd");
+    std::fs::write(avd.join("config.ini"), "avd.ini.displayname=Pixel 8 API 35\nimage.sysdir.1=system-images/android-35/google_apis/arm64-v8a/\n").expect("config");
+    let ui = start_ui(&home, &sdk);
+    let own = format!("http://127.0.0.1:{}", ui.port);
+    let get = || serde_json::from_str::<Value>(&request(&ui, "GET", "/api/fix", "", &own).1).expect("json");
+    let line = |v: &Value| v["lines"].as_array().and_then(|l| l.iter().find(|x| x["kind"] == "android")).cloned().unwrap_or(Value::Null);
+    let (st, r) = request(&ui, "POST", "/api/fix", &json!({ "action": "start", "area": "android", "avd": "Pixel_User", "confirmed": true }).to_string(), &own);
+    assert_eq!(st, 200, "{r}");
+    let v = wait_job(&ui, &own, |j| j["state"] != "running");
+    assert_eq!(v["job"]["state"], "done", "{v}");
+    let port = std::fs::read_dir(&sdk).expect("sdk").flatten().find_map(|e| e.file_name().to_string_lossy().strip_prefix("running-").map(str::to_owned)).expect("running");
+    // The person's own emulator-5554 runs too, started elsewhere (no process to read its name from).
+    std::fs::write(sdk.join("user-5554"), "").expect("user emulator");
+
+    let a = line(&get());
+    let running: Vec<(String, String, String)> = a["choices"]
+        .as_array()
+        .expect("choices")
+        .iter()
+        .filter(|c| c["act"] == "use")
+        .map(|c| (c["name"].as_str().unwrap_or("").to_owned(), c["serial"].as_str().unwrap_or("").to_owned(), c["note"].as_str().unwrap_or("").to_owned()))
+        .collect();
+    assert_eq!(
+        running,
+        [("Emulator".to_owned(), "emulator-5554".to_owned(), "in use".to_owned()), ("Pixel 8 · API 35".to_owned(), format!("emulator-{port}"), "running".to_owned())],
+        "{a}"
+    );
+    assert_eq!(a["detail"].as_str(), Some("Emulator · in use · 1 more running"), "{a}");
+    assert!(!a["choices"].as_array().expect("choices").iter().any(|c| c["act"] == "start"), "the running emulator is not offered to start: {a}");
+    let calls = std::fs::read_to_string(sdk.join("calls.log")).expect("calls");
+    assert!(!calls.contains("emulator-5554") && !calls.contains("emu avd name"), "no emulator is asked its name: {calls}");
+    drop(ui);
+    let _ = std::process::Command::new("pkill").args(["-f", &format!("{}/emulator/emulator", sdk.display())]).status();
     let _ = std::fs::remove_dir_all(&home);
 }

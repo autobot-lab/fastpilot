@@ -98,6 +98,10 @@ struct Plan {
 pub struct Choice {
     pub id: String,
     pub name: String,
+    /// A running Android device's serial, shown small next to its name (X2): two emulators of the
+    /// same kind stay apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
     /// What the button does: `start` an installed emulator, `use` a device or simulator for tests.
     #[serde(skip_serializing_if = "str::is_empty")]
     pub act: &'static str,
@@ -390,7 +394,7 @@ async fn android_offer() -> Option<Offer> {
         };
     }
     // DV1: the emulators already here first; a new test phone only as the second choice.
-    let choices = avds.iter().map(|a| Choice { id: a.clone(), name: a.clone(), act: "start", note: (a == AVD).then(|| "fastpilot's test phone".into()), button: Some("Start"), confirm: Some(avd_confirm(a)) }).collect();
+    let choices = avds.iter().map(|a| Choice { id: a.clone(), name: a.clone(), serial: None, act: "start", note: (a == AVD).then(|| "fastpilot's test phone".into()), button: Some("Start"), confirm: Some(avd_confirm(a)) }).collect();
     let mut offer = Offer::note("android", "Android emulator", "No emulator is running. Start one of the emulators on this computer; tests use it.");
     offer.choices = choices;
     if let Ok(Some(p)) = plan.as_ref()
@@ -425,11 +429,11 @@ async fn ios_offer() -> Option<Offer> {
             }
             // DC4: the simulator already in use has no "Use for tests".
             let picked = chosen.as_deref() == Some(udid.as_str()) || in_use.as_deref() == Some(udid.as_str());
-            Choice { id: udid.clone(), name: name.clone(), act: "use", note: (!notes.is_empty()).then(|| notes.join(" · ")), button: (!picked).then_some("Use for tests"), confirm: None }
+            Choice { id: udid.clone(), name: name.clone(), serial: None, act: "use", note: (!notes.is_empty()).then(|| notes.join(" · ")), button: (!picked).then_some("Use for tests"), confirm: None }
         })
         .collect();
     if chosen.is_some() {
-        choices.push(Choice { id: String::new(), name: "Any running simulator".into(), act: "use", note: None, button: Some("Use for tests"), confirm: None });
+        choices.push(Choice { id: String::new(), name: "Any running simulator".into(), serial: None, act: "use", note: None, button: Some("Use for tests"), confirm: None });
     }
     let runner = fastpilot_ios::runner::xctestrun(fastpilot_ios::runner::Target::Simulator).is_some();
     let mut offer = match ios_plan().filter(|_| !runner) {
@@ -521,32 +525,120 @@ pub fn autostart() -> Option<bool> {
     }
 }
 
-/// AVD names of the emulators of this SDK running on this computer, by port, read from the process list
-/// (`-avd NAME ... -port P`). Nothing is sent to any emulator or phone.
+/// AVD names of the emulators running on this computer, read from the process list
+/// (`-avd NAME ... -port P` or `-ports P,A`). Nothing is sent to any emulator or phone.
 fn running_avd_names() -> std::collections::HashMap<u16, String> {
-    let mut by_port = std::collections::HashMap::new();
-    let Ok(out) = std::process::Command::new("ps").args(["-Ao", "command"]).stdin(std::process::Stdio::null()).output() else { return by_port };
-    // Only emulators of this SDK (its emulator or qemu binary): the ones adb here lists.
-    let root = sdk_root().display().to_string();
-    for line in String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains(&root)) {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let after = |flag: &str| words.windows(2).find(|w| w[0] == flag).map(|w| w[1]);
-        if let (Some(avd), Some(port)) = (after("-avd"), after("-port").and_then(|p| p.parse::<u16>().ok()))
-            && avd_name_ok(avd)
-        {
-            by_port.insert(port, avd.to_owned());
+    let Ok(out) = std::process::Command::new("ps").args(["-Ao", "command"]).stdin(std::process::Stdio::null()).output() else { return Default::default() };
+    avd_names_in(&String::from_utf8_lossy(&out.stdout), &sdk_roots())
+}
+
+/// The SDK folders whose emulators adb here lists: ANDROID_HOME (or the usual place), and the
+/// folders of the adb and emulator programs fastpilot uses. X2: with only the first, a HOME
+/// without ANDROID_HOME (adb found on PATH) named no emulator at all.
+fn sdk_roots() -> Vec<String> {
+    let mut roots = vec![sdk_root()];
+    for (rel, name) in [("platform-tools/adb", "adb"), ("emulator/emulator", "emulator")] {
+        if let Some(root) = sdk(rel, name).and_then(|p| std::fs::canonicalize(p).ok()).and_then(|p| p.parent()?.parent().map(Path::to_path_buf)) {
+            roots.push(root);
         }
+    }
+    let mut roots: Vec<String> = roots.into_iter().map(|r| r.display().to_string()).filter(|r| r.len() > 1).collect();
+    roots.dedup();
+    roots
+}
+
+/// The emulators of `roots` in a process list, by console port. One emulator started without a
+/// port (Android Studio does that) is kept under port 0: [`android_names`] matches it to the one
+/// running serial no other emulator has.
+fn avd_names_in(ps: &str, roots: &[String]) -> std::collections::HashMap<u16, String> {
+    let mut by_port = std::collections::HashMap::new();
+    let mut portless = Vec::new();
+    for line in ps.lines().filter(|l| roots.iter().any(|r| l.contains(&format!("{r}/")))) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        // The program, or (a script started through its interpreter) the word after it.
+        let emulator = |w: &&str| w.rsplit('/').next().is_some_and(|p| p.starts_with("qemu-system") || p == "emulator");
+        if !words.iter().take(2).any(emulator) {
+            continue;
+        }
+        let after = |flag: &str| words.windows(2).find(|w| w[0] == flag).map(|w| w[1]);
+        let Some(avd) = after("-avd").filter(|a| avd_name_ok(a)) else { continue };
+        let port = after("-port").or_else(|| after("-ports").and_then(|p| p.split(',').next())).and_then(|p| p.parse::<u16>().ok());
+        match port {
+            Some(port) => {
+                by_port.insert(port, avd.to_owned());
+            }
+            // The emulator binary starts qemu with the same arguments: one emulator, two lines.
+            None if !portless.iter().any(|p: &String| p == avd) => portless.push(avd.to_owned()),
+            None => {}
+        }
+    }
+    portless.retain(|a| !by_port.values().any(|v| v == a));
+    if let [one] = portless.as_slice() {
+        by_port.insert(0, one.clone());
     }
     by_port
 }
 
-/// How a running Android device is named for the person: its emulator's name, or "Android phone
-/// (physical)"; the serial only when nothing better is known.
-fn android_name(serial: &str, names: &std::collections::HashMap<u16, String>) -> String {
-    match serial.strip_prefix("emulator-").and_then(|p| p.parse::<u16>().ok()) {
-        Some(port) => names.get(&port).cloned().unwrap_or_else(|| "Emulator".into()),
+/// The AVD name of each running serial: by its port, or (port 0 in `names`) the one emulator
+/// started without a port, when exactly one serial is left without a name.
+fn android_names(running: &[String], names: &std::collections::HashMap<u16, String>) -> std::collections::HashMap<String, String> {
+    let port = |s: &str| s.strip_prefix("emulator-").and_then(|p| p.parse::<u16>().ok());
+    let mut out: std::collections::HashMap<String, String> = running.iter().filter_map(|s| Some((s.clone(), names.get(&port(s)?)?.clone()))).collect();
+    let left: Vec<&String> = running.iter().filter(|s| port(s).is_some() && !out.contains_key(*s)).collect();
+    if let (Some(avd), [one]) = (names.get(&0), left.as_slice()) {
+        out.insert((*one).clone(), avd.clone());
+    }
+    out
+}
+
+/// Where the emulators' settings are (`<name>.avd/config.ini`).
+fn avd_home() -> Option<PathBuf> {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    env("ANDROID_AVD_HOME").or_else(|| env("ANDROID_EMULATOR_HOME").map(|p| p.join("avd"))).or_else(|| env("ANDROID_USER_HOME").map(|p| p.join("avd"))).or_else(|| env("HOME").map(|h| h.join(".android/avd")))
+}
+
+/// How an emulator is named for the person, from its own settings file (nothing is asked from the
+/// emulator): its display name and Android version, "Pixel 8 · API 35"; else its AVD name.
+pub fn avd_label(avd: &str) -> String {
+    let config = avd_home().and_then(|d| std::fs::read_to_string(d.join(format!("{avd}.avd/config.ini"))).ok()).unwrap_or_default();
+    let value = |key: &str| config.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_owned()));
+    let clean = |t: &str| t.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_owned();
+    let display = value("avd.ini.displayname").map(|d| clean(&d)).filter(|d| !d.is_empty()).unwrap_or_else(|| avd.replace('_', " "));
+    let level = |t: &str| t.split_once("android-").and_then(|(_, r)| r.split(['/', '\\']).next()).and_then(|n| n.parse::<u16>().ok());
+    let api = value("image.sysdir.1").and_then(|v| level(&v)).or_else(|| value("target").and_then(|v| level(&v)));
+    // "Pixel 8 API 35" / "fastpilot api35": the version once, after a dot.
+    let lower = display.to_ascii_lowercase();
+    let (base, named) = match lower.rfind("api") {
+        Some(i) if display[i + 3..].trim().parse::<u16>().is_ok() && !display[..i].trim_end().is_empty() => (display[..i].trim_end().to_owned(), display[i + 3..].trim().parse::<u16>().ok()),
+        _ => (display.clone(), None),
+    };
+    match api.or(named) {
+        Some(n) => format!("{base} · API {n}"),
+        None => display,
+    }
+}
+
+/// How a running Android device is named for the person: its emulator's name ("Pixel 8 · API 35"),
+/// "Emulator" when that is unknown, or "Android phone (physical)". The serial is shown next to it.
+fn android_label(serial: &str, avds: &std::collections::HashMap<String, String>) -> String {
+    match avds.get(serial) {
+        Some(avd) => avd_label(avd),
+        None if serial.starts_with("emulator-") => "Emulator".into(),
         None => "Android phone (physical)".into(),
     }
+}
+
+/// The Android device tests use: the one picked on the Device page (`android_serial`) while it
+/// runs, else the first running one.
+pub fn android_in_use(running: &[String]) -> Option<String> {
+    let chosen = fastpilot_core::config::var("FASTPILOT_ANDROID_SERIAL").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    chosen.filter(|c| running.contains(c)).or_else(|| running.first().cloned())
+}
+
+/// "Pixel 8 · API 35 (emulator-5556)" for each serial, read without contacting any device.
+pub fn android_labels(running: &[String]) -> Vec<String> {
+    let avds = android_names(running, &running_avd_names());
+    running.iter().map(|s| format!("{} ({s})", android_label(s, &avds))).collect()
 }
 
 /// The installed emulator a test starts: `android_avd`, else fastpilot's test phone, else the first.
@@ -596,14 +688,14 @@ async fn android_line(offers: &[Offer]) -> Line {
         Some(adb) => adb_devices(adb).await.into_iter().filter(|(_, st)| st == "device").map(|(s, _)| s).collect(),
         None => vec![],
     };
-    let names = running_avd_names();
-    let chosen = fastpilot_core::config::var("FASTPILOT_ANDROID_SERIAL").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-    let in_use = chosen.clone().filter(|c| running.contains(c)).or_else(|| running.first().cloned());
+    let names = android_names(&running, &running_avd_names());
+    let in_use = android_in_use(&running);
     for serial in &running {
         let used = in_use.as_deref() == Some(serial.as_str());
         line.choices.push(Choice {
             id: serial.clone(),
-            name: android_name(serial, &names),
+            name: android_label(serial, &names),
+            serial: Some(serial.clone()),
             act: "use",
             note: Some(if used { "in use".into() } else { "running".into() }),
             button: (!used).then_some("Use for tests"),
@@ -611,14 +703,13 @@ async fn android_line(offers: &[Offer]) -> Line {
         });
     }
     // Only the emulators adb lists as running count as running (the process list may show others).
-    let running_avds: Vec<String> = running.iter().map(|r| android_name(r, &names)).collect();
-    for a in avds.iter().filter(|a| !running_avds.contains(a)) {
-        line.choices.push(Choice { id: a.clone(), name: a.clone(), act: "start", note: (a == AVD).then(|| "fastpilot's test phone".into()), button: Some("Start"), confirm: Some(avd_confirm(a)) });
+    for a in avds.iter().filter(|a| !names.values().any(|r| r == *a)) {
+        line.choices.push(Choice { id: a.clone(), name: avd_label(a), serial: None, act: "start", note: (a == AVD).then(|| "fastpilot's test phone".into()), button: Some("Start"), confirm: Some(avd_confirm(a)) });
     }
     if let Some(serial) = &in_use {
         line.ready = true;
         let more = running.len() - 1;
-        line.detail = format!("{} · in use{}", android_name(serial, &names), if more > 0 { format!(" · {more} more running") } else { String::new() });
+        line.detail = format!("{} · in use{}", android_label(serial, &names), if more > 0 { format!(" · {more} more running") } else { String::new() });
         return line;
     }
     if let Some(avd) = default_avd(&avds) {
@@ -685,7 +776,8 @@ async fn pick_android(serial: &str) -> Result<String, String> {
         return Err("That Android device is not running.".into());
     }
     fastpilot_core::config::write("android_serial", Some(serial)).map_err(|e| e.to_string())?;
-    let name = android_name(serial, &running_avd_names());
+    let running = [serial.to_owned()];
+    let name = android_label(serial, &android_names(&running, &running_avd_names()));
     Ok(format!("Tests use {name} now."))
 }
 
@@ -1128,6 +1220,54 @@ pub async fn api_change(axum::Json(body): axum::Json<serde_json::Value>) -> axum
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// X2 (v0.7.4): running emulators were called just "Emulator" on the Device page: with no
+    /// ANDROID_HOME and another HOME (adb found on PATH) none matched the SDK folder, and one that
+    /// Android Studio started without `-port` never had a name. Both are named now, from the
+    /// process list and the AVD's own settings file; nothing is asked from any emulator.
+    #[test]
+    fn running_emulators_are_named_from_their_process_and_settings() {
+        let ps = "COMMAND\n\
+            /Users/x/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd Small_Phone_API_35 -port 5556 -no-window\n\
+            /Users/x/Library/Android/sdk/emulator/emulator -avd Pixel_8_API_34 -ports 5558,5559\n\
+            /opt/other-sdk/emulator/emulator -avd Elsewhere -port 5564\n\
+            /Users/x/Library/Android/sdk/emulator/emulator -avd Studio_Phone -netdelay none\n\
+            /Users/x/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd Studio_Phone -netdelay none\n\
+            /bin/bash /tmp/sdk/emulator/emulator -avd Fake_Phone -port 5560\n\
+            vim -avd Not_An_Emulator -port 5562\n";
+        let roots = ["/Users/x/Library/Android/sdk".to_owned(), "/tmp/sdk".to_owned()];
+        let names = avd_names_in(ps, &roots);
+        let running: Vec<String> = ["emulator-5554", "emulator-5556", "emulator-5558", "emulator-5560", "R58M12"].map(String::from).to_vec();
+        let avds = android_names(&running, &names);
+        assert_eq!(avds.get("emulator-5556").map(String::as_str), Some("Small_Phone_API_35"));
+        assert_eq!(avds.get("emulator-5558").map(String::as_str), Some("Pixel_8_API_34"), "-ports");
+        assert_eq!(avds.get("emulator-5554").map(String::as_str), Some("Studio_Phone"), "the one emulator without a port");
+        assert_eq!(avds.get("emulator-5560").map(String::as_str), Some("Fake_Phone"));
+        assert!(!names.values().any(|v| v == "Not_An_Emulator" || v == "Elsewhere"), "only emulators of the SDK folders adb here uses: {names:?}");
+        assert_eq!(android_label("R58M12", &avds), "Android phone (physical)");
+        assert_eq!(android_label("emulator-5570", &avds), "Emulator");
+        // Two emulators without a port: neither is guessed.
+        let two = avd_names_in("/tmp/sdk/emulator/emulator -avd A\n/tmp/sdk/emulator/emulator -avd B\n", &roots);
+        assert!(android_names(&["emulator-5554".into(), "emulator-5556".into()], &two).is_empty());
+
+        // The label: the display name and Android version from the AVD's settings file.
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("fdd-x2-avd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Pixel_8_API_34.avd")).expect("avd");
+        std::fs::write(dir.join("Pixel_8_API_34.avd/config.ini"), "avd.ini.displayname=Pixel 8 API 34\nimage.sysdir.1=system-images/android-34/google_apis/arm64-v8a/\n").expect("config");
+        std::fs::create_dir_all(dir.join("Work.avd")).expect("avd");
+        std::fs::write(dir.join("Work.avd/config.ini"), "avd.ini.displayname=Work phone\ntarget=android-35\n").expect("config");
+        // SAFETY: test-only env mutation, serialized by ENV_LOCK.
+        unsafe { std::env::set_var("ANDROID_AVD_HOME", &dir) };
+        assert_eq!(avd_label("Pixel_8_API_34"), "Pixel 8 · API 34");
+        assert_eq!(avd_label("Work"), "Work phone · API 35");
+        assert_eq!(avd_label("Small_Phone_API_35"), "Small Phone · API 35", "no settings file: from the name");
+        assert_eq!(avd_label("fastpilot_api35"), "fastpilot · API 35");
+        assert_eq!(avd_label("Pixel_User"), "Pixel User");
+        unsafe { std::env::remove_var("ANDROID_AVD_HOME") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// S10: the one-time question. Yes starts, No leaves it (the Device page has Start), and with
     /// nobody to ask (a schedule, the dashboard) nothing starts until the person answers.

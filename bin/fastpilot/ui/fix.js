@@ -157,7 +157,7 @@ function lineRows(l, busy) {
       h("div", { class: "s" }, l.detail)),
     l.button ? h("button", { class: "btn sm p", disabled: busy, onclick: () => startLine(l) }, l.button) : null);
   const items = (l.choices || []).map((c) => h("li", { "data-id": c.id },
-    h("span", {}, h("b", {}, c.name), c.note ? h("span", { class: "s" }, ` · ${c.note}`) : null),
+    h("span", {}, h("b", {}, c.name), c.serial ? h("span", { class: "s muted mono" }, ` ${c.serial}`) : null, c.note ? h("span", { class: "s" }, ` · ${c.note}`) : null),
     c.button ? h("button", { class: "btn sm", disabled: busy, onclick: () => useDevice(l, c) }, c.button) : null));
   // fastpilot's own test phone as a second choice (DV1), when the Android offer has it.
   const add = l.kind === "android" ? (fixData.offers || []).find((o) => o.area === "android" && o.button && o.secondary) : null;
