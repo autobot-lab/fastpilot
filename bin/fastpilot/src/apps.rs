@@ -248,12 +248,13 @@ fn move_chats(from: &Path, app: &App) {
     let own = from.join(".fastpilot");
     let chats = own.join("history").join("chats");
     let real = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
-    // Nor into a `.fastpilot` that is a link (a cloned repo's, #183 L3).
+    // Nor through a link in the app's `.fastpilot` (a cloned repo's, #183 L3, #290 L30).
     let into = app.dir().join(".fastpilot");
-    if !only_chats(&own) || ![&own, &own.join("history"), &chats].iter().all(|d| real(d)) || into.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+    let to = into.join("history").join("chats");
+    let none_or_real = |p: &Path| p.symlink_metadata().map_or(true, |m| m.is_dir());
+    if !only_chats(&own) || ![&own, &own.join("history"), &chats].iter().all(|d| real(d)) || ![&into, &into.join("history"), &to].iter().all(|d| none_or_real(d)) {
         return;
     }
-    let to = into.join("history").join("chats");
     let Ok(rd) = std::fs::read_dir(&chats) else { return };
     let mut moved = false;
     for e in rd.flatten() {

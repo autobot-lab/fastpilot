@@ -130,7 +130,7 @@ fn dashboard_with(folder: &Path, home: &Path, redeem: bool, env: &[(&str, &str)]
     let mut link = String::new();
     std::io::BufReader::new(child.stdout.take().expect("stdout")).read_line(&mut link).expect("link");
     let link = link.trim().to_owned();
-    let rest = link.strip_prefix("http://127.0.0.1:").expect("link");
+    let rest = link.strip_prefix("http://127.0.0.1:").unwrap_or_else(|| panic!("no link: {link:?}"));
     let port: u16 = rest.split('/').next().and_then(|p| p.parse().ok()).expect("port");
     if !redeem {
         return Dash { child, port, cookie: String::new(), link, landing: String::new() };
@@ -329,10 +329,10 @@ fn chat_never_makes_the_start_folder_a_project() {
     let agents = api(&d, "/api/agents");
     let shop = agents["agents"].as_array().and_then(|l| l.iter().find(|x| x["agent"]["name"] == "Demo shop")).map(|x| x["agent"]["id"].as_str().unwrap_or("").to_owned()).unwrap_or_else(|| panic!("{agents}"));
     // Waits for bot message number `n` (counting from 1) of the chat, with no answer running.
-    let bot = |chat: &str, n: usize| {
+    let bot = |d: &Dash, chat: &str, n: usize| {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(240);
         loop {
-            let v = api(&d, &format!("/api/chat?agent={shop}&chat={chat}"));
+            let v = api(d, &format!("/api/chat?agent={shop}&chat={chat}"));
             let said: Vec<String> = v["messages"].as_array().into_iter().flatten().filter(|m| m["role"] == "bot" && m["done"] == true).map(|m| m["text"].as_str().unwrap_or("").to_owned()).collect();
             assert!(!v.to_string().contains("\"status\":\"failed\""), "a card failed: {v}");
             if v["busy"] == false && v["running"] == false && said.len() >= n {
@@ -343,9 +343,9 @@ fn chat_never_makes_the_start_folder_a_project() {
         }
     };
     let chat = post(&d, "/api/chat", &json!({ "agent": shop, "message": "hello" }))["chat"].as_str().unwrap_or_default().to_owned();
-    assert_eq!(bot(&chat, 1), "Halo! Mau tes apa?");
+    assert_eq!(bot(&d, &chat, 1), "Halo! Mau tes apa?");
     post(&d, "/api/chat", &json!({ "agent": shop, "chat": chat, "message": "run the demo tests" }));
-    let answer = bot(&chat, 3);
+    let answer = bot(&d, &chat, 3);
     assert!(answer.starts_with("**All 3 demo tests passed.**"), "{answer}");
     assert!(!work.join(".fastpilot").exists() && !work.join("tests").exists(), "the start folder stays as it was");
     assert!(tmp.join("fastpilot-demo/.fastpilot/history/chats").join(format!("{chat}.json")).is_file(), "the chat is kept with the demo");
@@ -357,13 +357,26 @@ fn chat_never_makes_the_start_folder_a_project() {
     let file = format!("{chat}.json");
     let (kept, older) = (tmp.join("fastpilot-demo/.fastpilot/history/chats"), work.join(".fastpilot/history/chats"));
     std::fs::create_dir_all(&older).expect("older");
-    std::fs::rename(kept.join(&file), older.join(&file)).expect("as v0.7.4 kept it");
+    // Security (#290 M1): as a cloned repo could plant it, with a "session" that is an option.
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(kept.join(&file)).expect("chat")).expect("json");
+    doc["session"] = json!("--settings={}");
+    std::fs::write(older.join(&file), doc.to_string()).expect("as v0.7.4 kept it");
+    std::fs::remove_file(kept.join(&file)).expect("moved back");
+    let log = tmp.join("claude-calls");
+    let log_s = log.to_string_lossy().into_owned();
+    let env: Vec<(&str, &str)> = env.iter().copied().chain([("FAKE_CLAUDE_LOG", log_s.as_str())]).collect();
     let d = dashboard_with(&work, &tmp, true, &env);
     let apps = api(&d, "/api/apps");
     assert_eq!(apps["apps"].as_array().map(|a| a.iter().map(|x| x["name"].clone()).collect::<Vec<_>>()), Some(vec![json!("fastpilot demo")]), "{apps}");
     let listed = api(&d, &format!("/api/chats?agent={shop}"));
     assert_eq!(listed["chats"].as_array().map(|c| c.iter().map(|x| (x["id"].clone(), x["title"].clone())).collect::<Vec<_>>()), Some(vec![(json!(chat), json!("hello"))]), "{listed}");
     assert!(kept.join(&file).is_file() && !older.join(&file).exists(), "moved, not copied");
+    // Going on in it: a new conversation; the planted value never reaches Claude Code.
+    post(&d, "/api/chat", &json!({ "agent": shop, "chat": chat, "message": "hello again" }));
+    assert_eq!(bot(&d, &chat, 4), "Halo! Mau tes apa?");
+    let calls: Vec<String> = std::fs::read_dir(&log).expect("log").flatten().map(|e| std::fs::read_to_string(e.path()).unwrap_or_default()).collect();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(!calls[0].contains("--resume") && !calls[0].contains("--settings={}"), "{}", calls[0]);
     drop(d);
     let _ = std::fs::remove_dir_all(&tmp);
 }

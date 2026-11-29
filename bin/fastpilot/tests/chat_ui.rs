@@ -200,7 +200,7 @@ fn chat_runs_checks_and_changes_only_what_the_user_clicks() {
     // S5 (v0.4): the bot knows the skill library (index here; each skill through the docs tool).
     assert!(sys.contains("- regression: ") && sys.contains("docs(topic: \"skill/<name>\")"), "skill index in the system prompt");
     let second = calls[1]["argv"].to_string();
-    assert!(second.contains("\"--resume\",\"fake-chat-1\""), "{second}");
+    assert!(second.contains("\"--resume\",\"00000000-0000-4000-8000-00000000f001\""), "{second}");
 
     // Already so: no card to click (was: `allow_eval_script 0 → false`).
     std::fs::write(home.join(".fastpilot/config.toml"), format!("{}allow_eval_script = false\n", config(&home))).expect("config");
@@ -2025,6 +2025,11 @@ fn a_chat_first_app_runs_its_tests_with_its_password_and_asks_its_code_once() {
     assert!(fp(&["run", "tests/login.md"], &[], "").contains(setup));
     let wrong = "0123456789abcdef0123456789abcdef";
     assert!(fp(&["run", "tests/login.md"], &[("FASTPILOT_APP", app.as_str()), ("FASTPILOT_APP_KEY", wrong)], "").contains(setup));
+    // F3 (#290 L31): a folder with only Chat history (no project since F3) is just as strict.
+    std::fs::remove_file(dash.join(".mcp.json")).expect("init");
+    std::fs::create_dir_all(dash.join(".fastpilot/history/chats")).expect("chats");
+    std::fs::write(dash.join(".fastpilot/history/chats/1.json"), r#"{"id":"1","messages":[]}"#).expect("chat");
+    assert!(fp(&["run", "tests/login.md"], &[], "").contains(setup));
     drop(ui);
     let _ = std::fs::remove_dir_all(home);
 }

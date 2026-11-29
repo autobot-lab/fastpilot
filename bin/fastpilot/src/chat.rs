@@ -247,8 +247,17 @@ fn open(agent: &str, id: &str) -> Option<String> {
     let past: Vec<Value> = doc["messages"].as_array().cloned().unwrap_or_default();
     let next = past.iter().filter_map(|m| m["id"].as_u64()).max().unwrap_or(0);
     let mut map = CHATS.lock().unwrap_or_else(|p| p.into_inner());
-    map.entry(id.to_owned()).or_insert_with(|| Chat { agent: agent.to_owned(), past, next, session: doc["session"].as_str().map(str::to_owned), ..Default::default() });
+    map.entry(id.to_owned()).or_insert_with(|| Chat { agent: agent.to_owned(), past, next, session: doc["session"].as_str().and_then(session_id), ..Default::default() });
     Some(id.to_owned())
+}
+
+/// Security (#290 M1): Claude Code's session ids are UUIDs. Anything else, such as a chat file a
+/// cloned repo planted with `"session": "--settings=…"`, never reaches `--resume`: that chat goes on
+/// in a new conversation.
+fn session_id(s: &str) -> Option<String> {
+    let parts: Vec<&str> = s.split('-').collect();
+    let shape = parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]);
+    (shape && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))).then(|| s.to_owned())
 }
 
 /// The chat a request means: `chat` when it is this agent's, else the agent's latest chat.
@@ -1494,6 +1503,7 @@ fn notes_update(agent: &str, resumed: bool, notes: Option<String>, before: Optio
 
 /// One `claude -p` run for the user's message, streamed into the bot message `bot`.
 async fn turn(agent: &str, text: &str, tickets: Option<&str>, bot: u64, resume: Option<String>) -> Res<()> {
+    let resume = resume.as_deref().and_then(session_id);
     // FC4: `agent` here is the chat (its key); the agent is the chat's.
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "fastpilot".into());
     let me = crate::agents::get_or_default(&chat_agent(agent));
@@ -4330,6 +4340,15 @@ pub fn run_saved(id: &str) -> Res<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Security (#290 M1): only a UUID is resumed; a planted value never becomes an option.
+    #[test]
+    fn only_a_claude_session_id_is_resumed() {
+        assert_eq!(session_id("1b4e28ba-2fa1-41d2-883f-0016d3cca427").as_deref(), Some("1b4e28ba-2fa1-41d2-883f-0016d3cca427"));
+        for bad in ["--settings={}", "-r", "", "fake-chat-1", "1b4e28ba-2fa1-41d2-883f-0016d3cca42", "1b4e28ba-2fa1-41d2-883f-0016d3cca42z", "1b4e28ba2fa141d2883f0016d3cca427----", "--4e28ba-2fa1-41d2-883f-0016d3cca427"] {
+            assert_eq!(session_id(bad), None, "{bad}");
+        }
+    }
 
     /// E4: a bot-chosen password name becomes the test account's, the same name everywhere.
     /// F3: only a message that asks to undo and nothing else is an undo request.
