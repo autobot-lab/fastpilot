@@ -7,7 +7,8 @@ session, log in with one run_flow, then call finish. Every invocation is logged 
 $FAKE_CLAUDE_LOG (argv, prompt, tool names, tool results) for the test to inspect.
 
 Env: FAKE_CLAUDE_FAIL=1 asserts a text that is not there; FAKE_CLAUDE_DELAY_MS waits before
-each tool call; FAKE_CLAUDE_NOLOGIN=1 behaves like a logged-out Claude Code.
+each tool call; FAKE_CLAUDE_NOLOGIN=1 behaves like a logged-out Claude Code (also for
+`claude auth status`); FAKE_CLAUDE_AUTH=unknown is a Claude Code without `auth status`.
 """
 import json, os, subprocess, sys, time
 
@@ -16,6 +17,15 @@ if argv == ["--version"]:
     # FAKE_CLAUDE_VERSION: pretend to be another version (QA B1: an old Claude Code).
     print(os.environ.get("FAKE_CLAUDE_VERSION", "9.9.9") + " (Claude Code, fake)")
     sys.exit(0)
+
+if argv[:2] == ["auth", "status"]:
+    # X1 (v0.7.5): `claude auth status --json`, as Claude Code 2.1.332 prints it (exit 1 when out).
+    if os.environ.get("FAKE_CLAUDE_AUTH") == "unknown":
+        print("error: unknown command 'auth'", file=sys.stderr)
+        sys.exit(1)
+    signed_in = os.environ.get("FAKE_CLAUDE_NOLOGIN") != "1"
+    print(json.dumps({"loggedIn": signed_in, "authMethod": "claude.ai" if signed_in else "none", "apiProvider": "firstParty"}, indent=2))
+    sys.exit(0 if signed_in else 1)
 
 def opt(name):
     return argv[argv.index(name) + 1] if name in argv else None

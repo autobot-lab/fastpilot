@@ -522,8 +522,9 @@ function pageDevice() {
             h("div", { class: "s" }, c.detail),
             // FC4b: no command on the main view; Fix (below) does it, or `fastpilot doctor` shows it.
             c.hint && !COMMAND.test(c.hint) ? h("div", { class: "hint" }, "→ ", c.hint) : null,
-            null),
-          h("span", { class: "tag" + (c.status === "ok" ? "" : " " + c.status) }, c.status === "ok" ? "Ready" : c.status === "warn" ? "Attention" : "Not ready"))),
+            // X1: installed but not signed in: the same button as Chat's "Sign in to Claude" card.
+            c.action === "claude_signin" ? signInButton() : null),
+          h("span", { class: "tag" + (c.status === "ok" ? "" : " " + c.status) }, c.status === "ok" ? "Ready" : c.action === "claude_signin" ? "Needs sign-in" : c.status === "warn" ? "Attention" : "Not ready"))),
       a === "android" && physOff ? h("div", { class: "row" }, h("div", { class: "s" }, "Phones plugged in stay off until you allow them in Limits, so only emulators are used. ", h("a", { class: "lk", href: "#/settings/limits" }, "Change it in Limits"))) : null,
     ]);
   }
@@ -1920,19 +1921,26 @@ function stepsLine(m, working, waiting) {
 
 // FC4 first minutes (g11a): Claude Code is not signed in. The button opens its sign-in (Terminal
 // with `claude` on a Mac); "Try again" sends the message that waited.
+async function claudeSignIn(note) {
+  try { const r = await api("/api/claude/signin", {}); note.textContent = r.message; } catch (e) { toast(e.message); }
+}
+
 function signInCard(again) {
-  let note = null;
-  const card = h("section", { class: "signin", "aria-label": "Sign in to Claude" },
+  const note = h("p", { class: "s muted", role: "status" });
+  return h("section", { class: "signin", "aria-label": "Sign in to Claude" },
     h("span", { class: "sico", "aria-hidden": "true" }, icon("key")),
     h("h2", {}, "Sign in to Claude"),
     h("p", { class: "sub" }, "fastpilot uses your Claude account to understand what you say. Sign in once."),
     h("div", { class: "btns" },
-      h("button", { type: "button", class: "btn p", onclick: async () => {
-        try { const r = await api("/api/claude/signin", {}); note.textContent = r.message; } catch (e) { toast(e.message); }
-      } }, "Sign in to Claude"),
+      h("button", { type: "button", class: "btn p", onclick: () => claudeSignIn(note) }, "Sign in to Claude"),
       again ? h("button", { type: "button", class: "btn", onclick: () => chatSend(again) }, "Try again") : null),
-    note = h("p", { class: "s muted", role: "status" }));
-  return card;
+    note);
+}
+
+// X1: the Device page's row for a Claude Code that is not signed in; "Check again" then shows Ready.
+function signInButton() {
+  const note = h("p", { class: "s muted", role: "status" });
+  return h("div", { class: "btns" }, h("button", { type: "button", class: "btn sm p", onclick: () => claudeSignIn(note) }, "Sign in to Claude"), note);
 }
 
 function chatMsg(m, last) {

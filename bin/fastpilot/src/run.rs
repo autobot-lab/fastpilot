@@ -683,6 +683,16 @@ pub async fn claude_ready() -> Result<String, String> {
     }
 }
 
+/// X1 (v0.7.5): whether the configured Claude Code is signed in, from `claude auth status --json`
+/// (`loggedIn`; an API key or token in the environment counts, as it does for Chat). `None` when
+/// it cannot tell (a Claude Code without the command, a timeout, output that is not JSON): the
+/// checks then stay as they were and Chat's "Sign in to Claude" card still catches a signed-out one.
+pub async fn claude_signed_in() -> Option<bool> {
+    let run = tokio::process::Command::new(claude_bin()).args(["auth", "status", "--json"]).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(10), run).await.ok()?.ok()?;
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()?.get("loggedIn")?.as_bool()
+}
+
 /// What the tools of one test case share with Claude Code's calls.
 struct Agent {
     fp: FastPilot,

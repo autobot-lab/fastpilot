@@ -2021,6 +2021,7 @@ async fn doctor_api(Query(q): Query<std::collections::HashMap<String, String>>) 
                 "detail": c.screen.clone().unwrap_or_else(|| c.detail.clone()),
                 "hint": c.screen_hint.clone().or_else(|| c.hint.clone()),
                 "setup": (!c.fixes.is_empty()).then(|| format!("fastpilot setup {}", c.area)),
+                "action": c.action,
             })
         })
         .collect();
