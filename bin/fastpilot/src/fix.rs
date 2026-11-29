@@ -417,6 +417,8 @@ async fn ios_offer() -> Option<Offer> {
     let chosen = fastpilot_core::config::var("FASTPILOT_IOS_UDID").ok().filter(|u| !u.trim().is_empty());
     let booted = sims.iter().find(|(_, _, st)| st == "Booted").map(|(u, _, _)| u.clone());
     let in_use = chosen.clone().filter(|c| sims.iter().any(|(u, _, _)| u == c)).or(booted);
+    // X3: until the one-time setup is done, no simulator is used by tests yet.
+    let runner = fastpilot_ios::runner::xctestrun(fastpilot_ios::runner::Target::Simulator).is_some();
     let mut choices: Vec<Choice> = sims
         .iter()
         .map(|(udid, name, st)| {
@@ -425,7 +427,12 @@ async fn ios_offer() -> Option<Offer> {
                 notes.push("running");
             }
             if in_use.as_deref() == Some(udid.as_str()) {
-                notes.push(if chosen.is_some() { "you picked it for tests" } else { "tests use it" });
+                notes.push(match (chosen.is_some(), runner) {
+                    (true, true) => "you picked it for tests",
+                    (false, true) => "tests use it",
+                    (true, false) => IOS_PICKED_BEFORE_SETUP,
+                    (false, false) => IOS_BEFORE_SETUP,
+                });
             }
             // DC4: the simulator already in use has no "Use for tests".
             let picked = chosen.as_deref() == Some(udid.as_str()) || in_use.as_deref() == Some(udid.as_str());
@@ -435,7 +442,6 @@ async fn ios_offer() -> Option<Offer> {
     if chosen.is_some() {
         choices.push(Choice { id: String::new(), name: "Any running simulator".into(), serial: None, act: "use", note: None, button: Some("Use for tests"), confirm: None });
     }
-    let runner = fastpilot_ios::runner::xctestrun(fastpilot_ios::runner::Target::Simulator).is_some();
     let mut offer = match ios_plan().filter(|_| !runner) {
         Some(p) => Offer::from_plan(&p, IOS_SETUP),
         None if sims.is_empty() => Offer::note("ios", "iPhone simulator", "No iPhone simulator is installed. Xcode › Settings › Components: install an iOS simulator."),
@@ -452,6 +458,10 @@ async fn ios_offer() -> Option<Offer> {
 
 /// What the doctor, init and the Device page say while the runner is not built yet.
 pub const IOS_SETUP: &str = "iPhone testing needs a one-time setup (about 5 minutes)";
+/// The simulator tests will use, before the one-time setup (X3: never "tests use it" yet).
+const IOS_BEFORE_SETUP: &str = "set up iPhone testing first";
+/// The simulator the person picked, before the one-time setup.
+const IOS_PICKED_BEFORE_SETUP: &str = "you picked it for tests · set up iPhone testing first";
 
 /// Build the iPhone test runner (`fastpilot setup ios --yes`, its output in the log). `None`
 /// without Xcode.

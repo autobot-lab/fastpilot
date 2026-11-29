@@ -330,14 +330,16 @@ fn installed_emulators_and_simulators_come_first() {
         let ios = v["offers"].as_array().and_then(|o| o.iter().find(|x| x["area"] == "ios")).cloned().expect("ios offer");
         assert_eq!((ios["detail"].as_str(), ios["button"].as_str()), (Some("iPhone testing needs a one-time setup (about 5 minutes)"), Some("Set up iPhone testing")), "{ios}");
         let names: Vec<String> = ios["choices"].as_array().expect("choices").iter().map(|c| format!("{}|{}", c["name"].as_str().unwrap_or(""), c["note"].as_str().unwrap_or(""))).collect();
-        assert_eq!(names, ["iPhone 16|running · tests use it", "iPhone SE (3rd generation)|"], "no watch, the running one in use");
+        // X3 (v0.7.4): before the one-time setup no simulator is used by tests yet; the row said
+        // "tests use it" under "Needs one-time setup".
+        assert_eq!(names, ["iPhone 16|running · set up iPhone testing first", "iPhone SE (3rd generation)|"], "no watch; no 'tests use it' before setup");
         let (st, r) = post(json!({ "action": "pick-simulator", "udid": "BBBB-2222" }));
         assert_eq!((st, r["ok"].as_str()), (200, Some("Tests use iPhone SE (3rd generation) now.")), "{r}");
         let cfg = std::fs::read_to_string(home.join(".fastpilot/config.toml")).unwrap_or_default();
         assert!(cfg.contains("ios_udid") && cfg.contains("BBBB-2222"), "{cfg}");
         let ios = get()["offers"].as_array().and_then(|o| o.iter().find(|x| x["area"] == "ios")).cloned().expect("ios offer");
         let picked = ios["choices"].as_array().and_then(|c| c.iter().find(|x| x["id"] == "BBBB-2222")).cloned().expect("picked");
-        assert_eq!((picked["note"].as_str(), picked["button"].clone()), (Some("you picked it for tests"), Value::Null), "{ios}");
+        assert_eq!((picked["note"].as_str(), picked["button"].clone()), (Some("you picked it for tests · set up iPhone testing first"), Value::Null), "{ios}");
         assert!(ios["choices"].as_array().is_some_and(|c| c.iter().any(|x| x["id"] == "" && x["button"] == "Use for tests")), "back to any running one: {ios}");
         let (st, _) = post(json!({ "action": "pick-simulator", "udid": "CCCC-3333" }));
         assert_eq!(st, 409, "a watch is not an iPhone simulator");
@@ -415,6 +417,7 @@ fn the_device_page_has_one_line_per_kind_and_asks_once() {
         assert!(i["button"].is_null(), "nothing to do: {i}");
         assert_eq!(i["choices"].as_array().map(Vec::len), Some(2), "every iPhone simulator is under Change, not on the line: {i}");
         assert!(i["choices"][0]["name"] == "iPhone 16" && i["choices"][0]["button"].is_null() && i["choices"][1]["button"] == "Use for tests", "only the others can be picked: {i}");
+        assert_eq!(i["choices"][0]["note"].as_str(), Some("running · tests use it"), "set up: the running one is used: {i}");
     }
     // DC4/M4: no button names a device ID.
     for l in v["lines"].as_array().into_iter().flatten() {
