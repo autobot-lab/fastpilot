@@ -343,8 +343,8 @@ async fn install_android(asked: bool, device: Option<&str>) -> Option<bool> {
             Some(w) => {
                 let others: Vec<String> = serials.iter().filter(|s| *s != w).cloned().collect();
                 println!("\nAndroid: tests use {}\n  install the demo app on it: fastpilot demo --android", labelled(std::slice::from_ref(w)));
-                if !others.is_empty() {
-                    println!("  also running: {} (pick one with --device <serial>)", labelled(&others));
+                for (label, serial) in crate::fix::android_labels(&others).iter().zip(&others) {
+                    println!("  also running: {label}. To use it, add --device {serial}");
                 }
             }
         }

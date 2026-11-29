@@ -592,6 +592,6 @@ fn demo_names_the_device_tests_use_first() {
     let out = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let android = out.split("\nAndroid").nth(1).unwrap_or_default();
     assert!(android.starts_with(": tests use Emulator (emulator-5556)"), "{out}");
-    assert!(android.contains("install the demo app on it: fastpilot demo --android") && android.contains("also running: Emulator (emulator-5554)"), "{out}");
+    assert!(android.contains("install the demo app on it: fastpilot demo --android") && android.contains("\n  also running: Emulator (emulator-5554). To use it, add --device emulator-5554\n"), "{out}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
