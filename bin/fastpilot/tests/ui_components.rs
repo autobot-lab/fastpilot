@@ -666,3 +666,22 @@ async fn every_page_can_be_said_in_chat_and_cards_open_only_our_pages() {
     }
     assert_eq!(sent, "\"The test account is saved now. Run that check again with it.\"");
 }
+
+/// X4 (v0.7.5): the Device page said "8 ready · 1 need attention". Counts now agree with their noun.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_device_page_counts_in_words() {
+    if !chrome_available() {
+        return eprintln!("skipping: no Chrome");
+    }
+    let d = dashboard("ui-x4", |_| {}).await;
+    let c = &d.client;
+    open(c, "#/device", "Device").await;
+    for _ in 0..100 {
+        if eval(c, "String(!doctorBusy && !!doctorCache)").await == "\"true\"" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let tops = eval(c, "(() => { const row = (status) => ({ area: 'web', name: 'x', status, detail: 'x' }); const top = (checks) => { doctorCache = { at: new Date(), checks }; pageDevice(); return document.querySelector('#top .pill').textContent; }; return [top([row('ok'), row('warn')]), top([row('ok'), row('ok'), row('warn'), row('fail')]), top([row('ok')])].join('|'); })()").await;
+    assert_eq!(tops, "\"● 1 ready · 1 needs attention|● 2 ready · 2 need attention|● 1 ready · 0 need attention\"");
+}

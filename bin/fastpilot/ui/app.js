@@ -499,7 +499,7 @@ function pageDevice() {
   if (doctorCache && !doctorCache.error) {
     const ok = doctorCache.checks.filter((c) => c.status === "ok").length;
     const bad = doctorCache.checks.length - ok;
-    top.push(h("span", { class: "pill" + (bad ? " grey" : "") }, `● ${ok} ready · ${bad} need attention`));
+    top.push(h("span", { class: "pill" + (bad ? " grey" : "") }, `● ${ok} ready · ${bad} ${bad === 1 ? "needs" : "need"} attention`));
   }
   $top().replaceChildren(...top);
   const header = h("div", { class: "gh" }, icon("device"), "device · check results",

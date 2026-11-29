@@ -335,9 +335,11 @@ pub fn render_with(checks: &[Check], verbose: bool) -> String {
             Status::Warn => "!",
             Status::Fail => "✗",
         };
+        // X4 (v0.7.5): a name longer than the column ("Claude Code registration") gets "name: text".
+        let label = if c.name.chars().count() < 12 { format!("{:<12}", c.name) } else { format!("{}:", c.name) };
         match (&c.ids, verbose) {
-            (Some(ids), true) => out.push(format!("  {mark} {:<12} {} [{ids}]", c.name, c.detail)),
-            _ => out.push(format!("  {mark} {:<12} {}", c.name, c.detail)),
+            (Some(ids), true) => out.push(format!("  {mark} {label} {} [{ids}]", c.detail)),
+            _ => out.push(format!("  {mark} {label} {}", c.detail)),
         }
         if let (Some(h), false) = (&c.hint, c.status == Status::Ok) {
             out.push(format!("    → {h}"));
@@ -345,7 +347,7 @@ pub fn render_with(checks: &[Check], verbose: bool) -> String {
     }
     let fixes = checks.iter().map(|c| c.fixes.len()).sum::<usize>();
     if fixes > 0 {
-        out.push(format!("\n{fixes} fix(es) can be applied for you: fastpilot setup (asks before each)"));
+        out.push(format!("\n{fixes} {} can be applied for you: fastpilot setup (asks before each)", if fixes == 1 { "fix" } else { "fixes" }));
     }
     out.join("\n")
 }
@@ -495,7 +497,14 @@ mod tests {
         assert!(render_with(&dev, true).contains("Android emulator: sdk gphone64 arm64 [emulator-5556]"), "{}", render_with(&dev, true));
         let text = render(&list);
         assert!(text.contains("web:\n  ✓ Chrome") && text.contains("  ✗ adb") && text.contains("→ install the SDK"), "{text}");
-        assert!(text.contains("1 fix(es) can be applied"), "{text}");
+        assert!(text.contains("\n1 fix can be applied for you"), "{text}");
+        // X4 (v0.7.5): one fix, two fixes; a name longer than the column gets "name: text", not
+        // "Claude Code registration Claude Code does not know fastpilot yet".
+        let two = vec![check("ios", "runner", Status::Warn, "x").fix("a", "a", &[]).fix("b", "b", &[])];
+        assert!(render(&two).contains("\n2 fixes can be applied for you"), "{}", render(&two));
+        let long = vec![check("run", "Claude Code registration", Status::Warn, "Claude Code does not know fastpilot yet")];
+        assert!(render(&long).contains("  ! Claude Code registration: Claude Code does not know fastpilot yet"), "{}", render(&long));
+        assert!(!text.contains("fix(es)"), "{text}");
         let none: Vec<String> = Vec::new();
         assert!(!failed(&list, &none), "android failing does not fail a plain `doctor`");
         assert!(failed(&list, &["android".to_owned()]));
