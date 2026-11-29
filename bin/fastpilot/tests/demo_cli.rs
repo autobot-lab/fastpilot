@@ -539,3 +539,59 @@ async fn demo_android_installs_the_app_and_its_login_runs() {
     client.cancel().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// A stand-in adb server that lists `devices` to every `host:devices` request.
+fn fake_adb_server(devices: &'static str) -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = l.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut s = s;
+            let mut len = [0u8; 4];
+            if s.read_exact(&mut len).is_err() {
+                continue;
+            }
+            let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap_or("0"), 16).unwrap_or(0);
+            let mut req = vec![0u8; n];
+            let _ = s.read_exact(&mut req);
+            if req == b"host:devices" {
+                let _ = s.write_all(format!("OKAY{:04x}{devices}", devices.len()).as_bytes());
+            } else {
+                let _ = s.write_all(b"FAIL0004nope");
+            }
+        }
+    });
+    port
+}
+
+/// X2 (v0.7.4): `fastpilot demo` named emulator-5554 first because it was first in adb's list,
+/// not the device tests use. It now names the device picked on the Device page (here
+/// emulator-5556) as the one the demo app goes on, and lists the others after it.
+#[test]
+fn demo_names_the_device_tests_use_first() {
+    let tmp = std::env::temp_dir().join(format!("fp-demo-x2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join(".fastpilot")).expect("home");
+    std::fs::write(tmp.join(".fastpilot/config.toml"), "android_serial = \"emulator-5556\"\n").expect("config");
+    let port = fake_adb_server("emulator-5554\tdevice\nemulator-5556\tdevice\n");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fastpilot"))
+        .arg("demo")
+        .current_dir(&tmp)
+        .env("HOME", &tmp)
+        .env_remove("FASTPILOT_CONFIG")
+        .env_remove("FASTPILOT_ANDROID_SERIAL")
+        .env_remove("ANDROID_SERIAL")
+        .env("FASTPILOT_ADB_SERVER", format!("127.0.0.1:{port}"))
+        // No SDK here: the emulators running on this computer are not read (they are not these).
+        .env("ANDROID_HOME", tmp.join("no-sdk"))
+        .env_remove("ANDROID_SDK_ROOT")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("demo");
+    let out = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let android = out.split("\nAndroid").nth(1).unwrap_or_default();
+    assert!(android.starts_with(": tests use Emulator (emulator-5556)"), "{out}");
+    assert!(android.contains("install the demo app on it: fastpilot demo --android") && android.contains("\n  also running: Emulator (emulator-5554). To use it, add --device emulator-5554\n"), "{out}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
