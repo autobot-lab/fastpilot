@@ -60,22 +60,135 @@ pub fn dir() -> PathBuf {
     fastpilot_core::config::path().parent().map(std::path::Path::to_path_buf).unwrap_or_else(std::env::temp_dir).join("ios")
 }
 
+/// `ios/setup.json`: what the person chose once (team, …) and the helper's bundle prefix.
+pub fn saved() -> serde_json::Value {
+    std::fs::read_to_string(dir().join("setup.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// Write one key of `ios/setup.json` (the folder is the person's own, 0700).
+pub fn save(key: &str, value: serde_json::Value) -> Result<(), String> {
+    let mut v = saved();
+    v[key] = value;
+    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir(), std::fs::Permissions::from_mode(0o700));
+    }
+    let tmp = dir().join(format!("setup.json.{}", std::process::id()));
+    std::fs::write(&tmp, v.to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir().join("setup.json")).map_err(|e| e.to_string())
+}
+
 /// The team the person picked when Xcode knows several (`ios/setup.json`, remembered).
 pub fn chosen_team() -> Option<String> {
-    let text = std::fs::read_to_string(dir().join("setup.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v["team"].as_str().map(str::to_owned).filter(|t| !t.is_empty())
+    saved()["team"].as_str().map(str::to_owned).filter(|t| !t.is_empty())
 }
 
 /// Remember the team the person picked; only one Xcode knows.
 pub fn choose_team(teams: &[Team], id: &str) -> Result<String, String> {
     let team = teams.iter().find(|t| t.id == id).ok_or("Xcode does not know this team. Pick one from the list.")?;
-    let path = dir().join("setup.json");
-    let mut v: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
-    v["team"] = serde_json::Value::String(team.id.clone());
-    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-    std::fs::write(&path, v.to_string()).map_err(|e| e.to_string())?;
+    save("team", serde_json::Value::String(team.id.clone()))?;
     Ok(format!("Using {}.", team.name))
+}
+
+/// A bundle prefix as fastpilot makes it: `dev.fastpilot.m` and 8 lowercase hex digits.
+pub fn valid_prefix(p: &str) -> bool {
+    p.strip_prefix("dev.fastpilot.m").is_some_and(|h| h.len() == 8 && h.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)))
+}
+
+/// The helper's bundle prefix on this Mac (`dev.fastpilot.m<8 hex>`): made once, saved, never
+/// asked. A free Apple ID may register only a few app ids a week, so it must stay the same.
+pub fn prefix() -> Result<String, String> {
+    if let Some(p) = saved()["prefix"].as_str().filter(|p| valid_prefix(p)) {
+        return Ok(p.to_owned());
+    }
+    let mut b = [0u8; 4];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).map_err(|e| e.to_string())?;
+    let p = format!("dev.fastpilot.m{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>());
+    save("prefix", serde_json::Value::String(p.clone()))?;
+    Ok(p)
+}
+
+/// Where the helper is built (`~/.fastpilot/ios/build-device`) and its sources written
+/// (`~/.fastpilot/ios/src`): no source tree needed, so an npm install can build it.
+pub fn build_dir() -> PathBuf {
+    dir().join("build-device")
+}
+
+/// The helper's install, after the person's click (E17 PR 2). Shown on line 5 while it runs and
+/// when it failed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Job {
+    pub udid: String,
+    pub stage: Stage,
+    /// When this stage started (ms since 1970): the page counts the time from it.
+    pub since_ms: u64,
+    /// Failed: Xcode's reason in one line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Failed: the full message for Copy details (home folder and user name as `~`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    Building,
+    Installing,
+    Trust,
+    Starting,
+    Failed,
+    Done,
+}
+
+/// Line 5 while the helper installs or after it failed (a finished install shows from the helper
+/// itself, its profile).
+pub fn with_job(c: &mut Checklist, job: &Job) {
+    let Some(s) = c.steps.iter_mut().find(|s| s.n == 5) else { return };
+    let working = |text: &str, hint: Option<&str>| Step { state: State::Working, since_ms: Some(job.since_ms), hint: hint.map(str::to_owned), ..step(5, HELPER, State::Working, text) };
+    *s = match job.stage {
+        Stage::Building => working("Building the helper…", Some("Keep the iPhone plugged in and unlocked. If your Mac asks for its password to sign, enter it and choose Always Allow.")),
+        Stage::Installing => working("Installing on the iPhone…", None),
+        Stage::Trust => working("On the iPhone: Settings › General › VPN & Device Management › your Apple ID › Trust. I continue when you have done it.", None),
+        Stage::Starting => working("Starting the helper…", None),
+        Stage::Failed => Step {
+            why: Some("Couldn't install the helper.".into()),
+            details: job.details.clone(),
+            button: button("Try again", "install_helper", false),
+            ..step(5, HELPER, State::Problem, format!("Xcode says: {}", job.reason.as_deref().unwrap_or("it stopped without a reason.")))
+        },
+        Stage::Done => return,
+    };
+}
+
+/// The one line of a failed build or install worth showing: Xcode's first `error:`, else the last
+/// line that says something.
+pub fn reason(log: &str) -> String {
+    let line = log
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.split_once("error: ").map(|(_, r)| r.trim()).filter(|r| !r.is_empty()))
+        .or_else(|| log.lines().map(str::trim).rfind(|l| !l.is_empty() && !l.starts_with("**")))
+        .unwrap_or("it stopped without a reason");
+    let mut out: String = home_as_tilde(line).chars().take(240).collect();
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
+}
+
+/// The Mac user's home folder and name as `~` (Copy details goes to tickets and chats).
+pub fn home_as_tilde(text: &str) -> String {
+    let mut t = fastpilot_core::redact(text);
+    if let Some(home) = std::env::var_os("HOME").map(|h| h.to_string_lossy().into_owned()).filter(|h| h.len() > 1) {
+        t = t.replace(&home, "~");
+    }
+    if let Some(user) = std::env::var_os("USER").map(|u| u.to_string_lossy().into_owned()).filter(|u| u.len() > 2) {
+        t = t.replace(&format!("/Users/{user}"), "~").replace(&user, "~");
+    }
+    t
 }
 
 /// The team the helper is signed with: the picked one, else the only one; `None` until there is one.
@@ -125,6 +238,12 @@ pub struct Step {
     /// Step 4 with several teams: the list to pick from.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub teams: Vec<Team>,
+    /// Working: when it started (ms since 1970); the page shows the time since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+    /// A problem: the full message behind Copy details.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -154,7 +273,7 @@ fn major(v: &str) -> Option<u32> {
 }
 
 fn step(n: u8, title: &'static str, state: State, text: impl Into<String>) -> Step {
-    Step { n, title, state, why: None, text: text.into(), hint: None, button: None, teams: vec![] }
+    Step { n, title, state, why: None, text: text.into(), hint: None, button: None, teams: vec![], since_ms: None, details: None }
 }
 
 fn button(label: &str, action: &'static str, opens: bool) -> Option<Button> {
@@ -392,6 +511,27 @@ mod tests {
         assert_eq!((c.steps[4].state, c.steps[4].why.as_deref(), c.can_test), (State::Problem, Some("The helper expired."), false));
         let other = HostFacts { profiles: vec![Profile { devices: vec!["OTHER".into()], ..profile }], ..newer };
         assert_eq!(checklist(&d, &other, None, at(0)).steps[4].state, State::Todo);
+    }
+
+    #[test]
+    fn the_helper_install_shows_on_line_5() {
+        let newer = HostFacts { xcode: Some("27.1".into()), sdk: Some("27.1".into()), teams: parse_teams(TEAMS_ONE.as_bytes()), ..mac() };
+        let base = checklist(&phone(), &newer, None, at(0));
+        let job = |stage| Job { udid: phone().udid, stage, since_ms: 1_000, reason: Some("No Accounts.".into()), details: Some("full".into()) };
+        for (stage, text) in [(Stage::Building, "Building the helper…"), (Stage::Installing, "Installing on the iPhone…"), (Stage::Starting, "Starting the helper…")] {
+            let mut c = base.clone();
+            with_job(&mut c, &job(stage));
+            assert_eq!((c.steps[4].state, c.steps[4].text.as_str(), c.steps[4].since_ms, c.steps[4].button.is_none()), (State::Working, text, Some(1_000), true));
+        }
+        let mut c = base.clone();
+        with_job(&mut c, &job(Stage::Failed));
+        assert_eq!((c.steps[4].state, c.steps[4].why.as_deref(), c.steps[4].text.as_str(), c.steps[4].details.as_deref()), (State::Problem, Some("Couldn't install the helper."), "Xcode says: No Accounts.", Some("full")));
+        let mut c = base.clone();
+        with_job(&mut c, &job(Stage::Done));
+        assert_eq!(c, base, "done shows from the helper's profile");
+        assert_eq!(reason("note: x\n/Users/u/p.xcodeproj: error: No Accounts: Add a new account in Accounts settings\n** BUILD FAILED **"), "No Accounts: Add a new account in Accounts settings.");
+        assert_eq!(reason("devicectl took longer than 300 s"), "devicectl took longer than 300 s.");
+        assert!(valid_prefix("dev.fastpilot.m0a1b2c3d") && !valid_prefix("dev.fastpilot.m0A1B2C3D") && !valid_prefix("com.evil;rm") && !valid_prefix("dev.fastpilot.m0a1b2c3"));
     }
 
     #[test]

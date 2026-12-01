@@ -30,16 +30,52 @@ case "$1" in
     case "$2 $3" in
       "list devices") cp "$FAKE/devices.json" "$out";;
       "device info") echo '{"result":{"passcodeRequired":false}}' > "$out";;
+      "device install")
+        [ -e "$FAKE/install-fails" ] && { echo '{"info":{"outcome":"failed"},"error":{"userInfo":{"NSLocalizedDescription":{"string":"The device is locked."}}}}' > "$out"; exit 1; }
+        echo '{"info":{"outcome":"success"},"result":{}}' > "$out";;
+      "device process")
+        n=$(cat "$FAKE/untrusted" 2>/dev/null || echo 0)
+        if [ "$n" -gt 0 ]; then
+          echo $((n - 1)) > "$FAKE/untrusted"
+          echo '{"info":{"outcome":"failed"},"error":{"userInfo":{"NSLocalizedDescription":{"string":"The request was denied by service delegate (SBMainWorkspace): the profile has not been explicitly trusted by the user."}}}}' > "$out"; exit 1
+        fi
+        echo '{"info":{"outcome":"success"},"result":{"process":{"processIdentifier":42}}}' > "$out";;
     esac;;
 esac
 exit 0
 "#;
-const XCODEBUILD: &str = "#!/bin/bash\necho \"xcodebuild $*\" >> \"$FAKE/calls.log\"\necho \"Xcode $(cat \"$FAKE/xcode\")\"\necho 'Build version 16B40'\n";
+/// `-version`, and `build-for-testing` of the helper: a signed host app whose profile lists the
+/// phone (7 days, as a free Apple ID's), or Xcode's "No Accounts" error with `$FAKE/build-fails`.
+const XCODEBUILD: &str = r#"#!/bin/bash
+echo "xcodebuild $*" >> "$FAKE/calls.log"
+if [ "$1" = "build-for-testing" ]; then
+  dd=""; dest=""; prev=""; for a in "$@"; do [ "$prev" = "-derivedDataPath" ] && dd="$a"; [ "$prev" = "-destination" ] && dest="${a#id=}"; prev="$a"; done
+  echo "note: building in $HOME/.fastpilot/ios/src for $USER"
+  if [ -e "$FAKE/build-fails" ]; then
+    echo "$HOME/.fastpilot/ios/src/ios-runner/FastpilotRunner.xcodeproj: error: No Accounts: Add a new account in Accounts settings. (in target 'FastpilotHost' from project 'FastpilotRunner')"
+    echo "** TEST BUILD FAILED **"; exit 65
+  fi
+  p="$dd/Build/Products"; mkdir -p "$p/Debug-iphoneos/FastpilotHost.app" "$p/Debug-iphoneos/FastpilotRunner-Runner.app"
+  exp=$(date -u -v+7d +%Y-%m-%dT%H:%M:%SZ)
+  for app in FastpilotHost FastpilotRunner-Runner; do
+    printf '0junk<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>ExpirationDate</key><date>%s</date><key>ProvisionedDevices</key><array><string>%s</string></array><key>TeamIdentifier</key><array><string>ABCDE12345</string></array></dict></plist>sig' "$exp" "$dest" > "$p/Debug-iphoneos/$app.app/embedded.mobileprovision"
+  done
+  touch "$p/FastpilotRunnerDevice_iphoneos27.1-arm64.xctestrun"
+  exit 0
+fi
+echo "Xcode $(cat "$FAKE/xcode")"
+echo 'Build version 16B40'
+"#;
 const SECURITY: &str = "#!/bin/bash\necho \"security $*\" >> \"$FAKE/calls.log\"\necho '     0 valid identities found'\n";
 const DEFAULTS: &str = "#!/bin/bash\necho \"defaults $*\" >> \"$FAKE/calls.log\"\n[ -e \"$FAKE/teams.plist\" ] && cat \"$FAKE/teams.plist\" || { echo 'Domain com.apple.dt.Xcode does not exist' >&2; exit 1; }\n";
 const OPEN: &str = "#!/bin/bash\necho \"open $*\" >> \"$FAKE/calls.log\"\n";
 
 const DEVICES: &str = r#"{"info":{"jsonVersion":2},"result":{"devices":[{"connectionProperties":{"pairingState":"paired","tunnelState":"disconnected","transportType":"wired"},"deviceProperties":{"name":"Yogi's iPhone","osVersionNumber":"27.2.1","developerModeStatus":"enabled","ddiServicesAvailable":false},"hardwareProperties":{"platform":"iOS","udid":"00008140-000A1C2E3F45001E"}}]}}"#;
+
+const TEAMS_ONE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+<key>IDEProvisioningTeamByIdentifier</key><dict><key>4A1B-ACCOUNT</key><array>
+<dict><key>isFreeProvisioningTeam</key><true/><key>teamID</key><string>ABCDE12345</string><key>teamName</key><string>Yogi A.</string><key>teamType</key><string>Personal Team</string></dict>
+</array></dict></dict></plist>"#;
 
 const TEAMS_TWO: &str = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
 <key>IDEProvisioningTeamByIdentifier</key><dict><key>4A1B-ACCOUNT</key><array>
@@ -79,6 +115,16 @@ impl Drop for Ui {
     }
 }
 
+/// A checkout's own device build (`ios-runner/build.sh --device`) wins over the one fastpilot
+/// builds; these tests need it absent.
+fn no_checkout_build() -> bool {
+    let there = Path::new(ROOT).join("ios-runner/build-device/Build/Products").exists();
+    if there {
+        eprintln!("skipping: ios-runner/build-device exists in this checkout");
+    }
+    !there
+}
+
 fn start(home: &Path, path: &str, fake: &Path) -> Ui {
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fastpilot"))
         .args(["ui", "--no-open"])
@@ -89,7 +135,6 @@ fn start(home: &Path, path: &str, fake: &Path) -> Ui {
         .env("FASTPILOT_DIR", home.join("project-fastpilot"))
         .env("FASTPILOT_KEYSTORE", "file")
         .env("FASTPILOT_LIVE_DIR", home.join("live"))
-        .env("FASTPILOT_IOS_RUNNER_DEVICE", home.join("no-helper"))
         .env("FASTPILOT_CLAUDE", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-claude-chat/claude"))
         .env("FAKE_CHAT_IPHONE", UDID)
         .env_remove("FASTPILOT_CONFIG")
@@ -268,7 +313,7 @@ async fn a_session_on_the_phone_names_the_steps_not_commands() {
     let (path, fake) = fakes(&home);
     let (h2, f2) = (home.clone(), fake.clone());
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fastpilot")).configure(move |c| {
-        c.arg("mcp").current_dir(ROOT).env("HOME", &h2).env("PATH", &path).env("FAKE", &f2).env("FASTPILOT_IOS_RUNNER_DEVICE", h2.join("no-helper")).env("FASTPILOT_LIVE_DIR", h2.join("live")).env_remove("FASTPILOT_CONFIG").env_remove("FASTPILOT_ALLOW_PHYSICAL_DEVICES");
+        c.arg("mcp").current_dir(ROOT).env("HOME", &h2).env("PATH", &path).env("FAKE", &f2).env("FASTPILOT_LIVE_DIR", h2.join("live")).env_remove("FASTPILOT_CONFIG").env_remove("FASTPILOT_ALLOW_PHYSICAL_DEVICES");
     });
     let client = ().serve(TokioChildProcess::new(cmd).expect("spawn")).await.expect("initialize");
     let call = |args: Value| {
@@ -291,5 +336,108 @@ async fn a_session_on_the_phone_names_the_steps_not_commands() {
     assert!(list.contains(&format!("setup needed: the iPhone {UDID}")) && !list.contains("tunnel") && !list.contains("ios doctor"), "{list}");
     assert!(!calls(&fake).contains("xcodebuild test"), "nothing was started on the phone: {}", calls(&fake));
     client.cancel().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+fn wait_phone(ui: &Ui, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let p = phone(ui);
+        if ok(&p) {
+            return p;
+        }
+        assert!(Instant::now() < until, "{what}: {p}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// E17 PR 2: Install helper on an npm-like install (no source tree, no checkout build): fastpilot
+/// writes the runner's sources from its binary to ~/.fastpilot/ios/src, builds them into
+/// ~/.fastpilot/ios/build-device signed for the one team Xcode knows with a bundle prefix it made
+/// once (`dev.fastpilot.m<8 hex>`), installs both apps with devicectl, and starts the helper; the
+/// line shows Building, Installing, Trust (the developer not trusted yet) and done. A failed build
+/// shows Xcode's reason in one line, with details that do not show the home folder.
+#[test]
+fn install_helper_builds_signs_and_installs_without_a_source_tree() {
+    if !no_checkout_build() {
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("fdd-device-e17-helper-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let (path, fake) = fakes(&home);
+    std::fs::write(fake.join("sdk"), "27.1\n").expect("sdk");
+    std::fs::write(fake.join("xcode"), "27.1").expect("xcode");
+    std::fs::write(fake.join("teams.plist"), TEAMS_ONE).expect("teams");
+    std::fs::write(fake.join("build-fails"), "").expect("fails");
+    let ui = start(&home, &path, &fake);
+    let post = |body: Value| {
+        let (st, text) = request(&ui, "POST", "/api/ios/setup", &body.to_string());
+        (st, json_of(&text))
+    };
+    let p = phone(&ui);
+    assert_eq!(states(&p), ["done", "done", "done", "done", "todo", "waiting"], "{p}");
+    assert_eq!(p["steps"][3]["text"], "Using Yogi A. (Personal Team).");
+
+    // A failed build: Xcode's reason in one line, details without the home folder; Try again.
+    let (st, r) = post(json!({ "udid": UDID, "action": "install_helper" }));
+    assert_eq!((st, r["ok"].as_str()), (200, Some("Building the helper. Keep the iPhone plugged in and unlocked.")), "{r}");
+    let p = wait_phone(&ui, "the build fails", |p| p["steps"][4]["state"] == "problem");
+    let s = &p["steps"][4];
+    assert_eq!(s["why"], "Couldn't install the helper.");
+    assert_eq!(s["text"], "Xcode says: No Accounts: Add a new account in Accounts settings. (in target 'FastpilotHost' from project 'FastpilotRunner').");
+    assert_eq!(s["button"]["label"], "Try again");
+    let details = s["details"].as_str().expect("details");
+    assert!(details.contains("No Accounts") && details.contains("~/.fastpilot/ios/src"), "{details}");
+    assert!(!details.contains(&home.display().to_string()), "the home folder is ~: {details}");
+
+    // Try again: Building, Installing, Starting, then Trust until the developer is trusted, done.
+    std::fs::remove_file(fake.join("build-fails")).expect("rm");
+    std::fs::write(fake.join("untrusted"), "2").expect("untrusted");
+    let (st, r) = post(json!({ "udid": UDID, "action": "install_helper" }));
+    assert_eq!(st, 200, "{r}");
+    let (st, r) = post(json!({ "udid": UDID, "action": "install_helper" }));
+    assert!(st == 409, "one install at a time, no second click: {r}");
+    let p = wait_phone(&ui, "the developer is not trusted yet", |p| p["steps"][4]["text"].as_str().is_some_and(|t| t.contains("VPN & Device Management")));
+    assert_eq!((p["steps"][4]["state"].as_str(), p["steps"][4]["since_ms"].is_u64()), (Some("working"), true), "{p}");
+    assert_eq!(p["steps"][4]["text"], "On the iPhone: Settings › General › VPN & Device Management › your Apple ID › Trust. I continue when you have done it.");
+    let p = wait_phone(&ui, "the helper is on the iPhone", |p| p["steps"][4]["state"] == "done");
+    assert_eq!(p["steps"][4]["text"], "The helper is on the iPhone. Free Apple ID: it stops working after 7 days, and fastpilot tells you before that.");
+    assert_eq!((p["steps"][5]["state"].as_str(), p["can_test"].as_bool()), (Some("todo"), Some(true)), "{p}");
+
+    // What ran: sources from the binary under ~/.fastpilot/ios, the team and a made prefix as
+    // arguments (no shell, no variable to type), both apps installed, the helper started.
+    let ios = home.join(".fastpilot/ios");
+    assert!(ios.join("src/ios-runner/FastpilotRunner.xcodeproj/xcshareddata/xcschemes/FastpilotRunnerDevice.xcscheme").exists(), "the sources come from the binary");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(ios.join("setup.json")).expect("setup.json")).expect("json");
+    let prefix = saved["prefix"].as_str().expect("prefix").to_owned();
+    assert!(prefix.starts_with("dev.fastpilot.m") && prefix.len() == "dev.fastpilot.m".len() + 8, "{prefix}");
+    let log = calls(&fake);
+    let build = log.lines().rfind(|l| l.starts_with("xcodebuild build-for-testing")).expect("built");
+    for part in [
+        format!("-project {}/src/ios-runner/FastpilotRunner.xcodeproj", ios.display()),
+        "-scheme FastpilotRunnerDevice".to_owned(),
+        format!("-destination id={UDID}"),
+        format!("-derivedDataPath {}/build-device", ios.display()),
+        "-allowProvisioningUpdates".to_owned(),
+        "CODE_SIGN_STYLE=Automatic".to_owned(),
+        "DEVELOPMENT_TEAM=ABCDE12345".to_owned(),
+        format!("FASTPILOT_BUNDLE_PREFIX={prefix}"),
+    ] {
+        assert!(build.contains(&part), "{part} in {build}");
+    }
+    assert!(log.contains(&format!("devicectl device install app --device {UDID} {}/build-device/Build/Products/Debug-iphoneos/FastpilotHost.app", ios.display())), "{log}");
+    assert!(log.contains("FastpilotRunner-Runner.app"), "{log}");
+    assert_eq!(log.matches(&format!("devicectl device process launch --device {UDID} {prefix}.runner")).count(), 3, "tried until trusted: {log}");
+    drop(ui);
+
+    // The prefix stays after a restart, and a session finds the helper there (device list).
+    let ui = start(&home, &path, &fake);
+    let p = phone(&ui);
+    assert_eq!(p["steps"][4]["state"], "done", "{p}");
+    std::fs::write(fake.join("build-fails"), "").expect("fails");
+    let again: Value = serde_json::from_str(&std::fs::read_to_string(ios.join("setup.json")).expect("setup.json")).expect("json");
+    assert_eq!(again["prefix"].as_str(), Some(prefix.as_str()));
+    drop(ui);
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -53,7 +53,17 @@ async fn read() -> Value {
     let host = fastpilot_ios::device::host().await;
     let chosen = setup::chosen_team();
     let now = SystemTime::now();
-    let phones: Vec<setup::Checklist> = devices.iter().map(|d| setup::checklist(d, &host, chosen.as_deref(), now)).collect();
+    let jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let phones: Vec<setup::Checklist> = devices
+        .iter()
+        .map(|d| {
+            let mut c = setup::checklist(d, &host, chosen.as_deref(), now);
+            if let Some(j) = jobs.get(&d.udid) {
+                setup::with_job(&mut c, j);
+            }
+            c
+        })
+        .collect();
     json!({ "phones": phones, "off": off })
 }
 
@@ -90,8 +100,7 @@ pub async fn api_change(axum::Json(body): axum::Json<Value>) -> Response {
             let teams = fastpilot_ios::device::host().await.teams;
             setup::choose_team(&teams, body["team"].as_str().unwrap_or(""))
         }
-        // E17 PR 2 builds and installs the helper from here.
-        "install_helper" => Err("Installing the helper from this card comes with the next fastpilot update.".to_owned()),
+        "install_helper" => start_install(udid).await,
         _ => Err("Unknown step.".to_owned()),
     };
     forget();
@@ -99,6 +108,166 @@ pub async fn api_change(axum::Json(body): axum::Json<Value>) -> Response {
         Ok(ok) => axum::Json(json!({ "ok": ok })).into_response(),
         Err(e) => refuse(StatusCode::CONFLICT, &e),
     }
+}
+
+/// The helper installs, by phone: the one running and the last one that ended (failed or done).
+static JOBS: Mutex<std::collections::BTreeMap<String, setup::Job>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn set_stage(udid: &str, stage: setup::Stage) {
+    let mut jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner());
+    let j = jobs.entry(udid.to_owned()).or_insert_with(|| setup::Job { udid: udid.to_owned(), stage, since_ms: now_ms(), reason: None, details: None });
+    if j.stage != stage {
+        *j = setup::Job { udid: udid.to_owned(), stage, since_ms: now_ms(), reason: None, details: None };
+    }
+    drop(jobs);
+    forget();
+}
+
+fn failed(udid: &str, reason: String, details: String) {
+    JOBS.lock().unwrap_or_else(|p| p.into_inner()).insert(udid.to_owned(), setup::Job { udid: udid.to_owned(), stage: setup::Stage::Failed, since_ms: now_ms(), reason: Some(reason), details: Some(setup::home_as_tilde(&details)) });
+    forget();
+}
+
+/// Install helper: the person's click on line 5, for a listed phone whose lines 1–4 are done. One
+/// install at a time on this Mac (a build takes minutes and the phone must stay plugged in).
+async fn start_install(udid: &str) -> Result<String, String> {
+    let host = fastpilot_ios::device::host().await;
+    let team = setup::team(&host.teams, setup::chosen_team().as_deref()).cloned().ok_or("Sign in with your Apple ID in Xcode first.")?;
+    let prefix = setup::prefix()?;
+    {
+        let mut jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner());
+        if jobs.values().any(|j| !matches!(j.stage, setup::Stage::Failed | setup::Stage::Done)) {
+            return Err("The helper is already being installed. Wait until it ends.".into());
+        }
+        jobs.insert(udid.to_owned(), setup::Job { udid: udid.to_owned(), stage: setup::Stage::Building, since_ms: now_ms(), reason: None, details: None });
+    }
+    let u = udid.to_owned();
+    tokio::spawn(async move {
+        if let Err((reason, details)) = install(&u, &team.id, &prefix).await {
+            failed(&u, reason, details);
+        }
+    });
+    Ok("Building the helper. Keep the iPhone plugged in and unlocked.".into())
+}
+
+const BUILD_LIMIT: Duration = Duration::from_secs(30 * 60);
+const INSTALL_LIMIT_SECS: u64 = 300;
+const TRUST_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// Build the helper from the sources in this binary into `~/.fastpilot/ios/build-device`, signed
+/// automatically for `team` with bundle ids under `prefix`, install it on the phone and start it
+/// once (which is where a free Apple ID's developer must be trusted on the phone). Every step is
+/// bounded; Err is Xcode's reason in one line and the full message.
+async fn install(udid: &str, team: &str, prefix: &str) -> Result<(), (String, String)> {
+    let fail = |what: &str| (what.to_owned(), what.to_owned());
+    // Only ids fastpilot read itself reach Xcode, and never through a shell.
+    if !team.chars().all(|c| c.is_ascii_alphanumeric()) || !setup::valid_prefix(prefix) || !udid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Err(fail("The team, the phone or the bundle prefix is not valid."));
+    }
+    let home = setup::dir();
+    let (src, build) = (home.join("src"), setup::build_dir());
+    crate::ios_setup::write_sources(&src).map_err(|e| fail(&format!("The helper's files could not be written ({e}).")))?;
+    let _ = std::fs::remove_dir_all(build.join("Build/Products"));
+    let log_path = home.join("helper-build.log");
+    let log = std::fs::File::create(&log_path).map_err(|e| fail(&format!("The build log could not be written ({e}).")))?;
+    let err = log.try_clone().map_err(|e| fail(&e.to_string()))?;
+    let mut cmd = tokio::process::Command::new("xcodebuild");
+    cmd.arg("build-for-testing")
+        .arg("-project")
+        .arg(src.join("ios-runner/FastpilotRunner.xcodeproj"))
+        .args(["-scheme", "FastpilotRunnerDevice", "-destination", &format!("id={udid}"), "-derivedDataPath"])
+        .arg(&build)
+        .args(["-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration", "CODE_SIGN_STYLE=Automatic", "CODE_SIGN_IDENTITY=Apple Development"])
+        .arg(format!("DEVELOPMENT_TEAM={team}"))
+        .arg(format!("FASTPILOT_BUNDLE_PREFIX={prefix}"))
+        .arg("-quiet")
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(err)
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| fail(&format!("Xcode could not start ({e}).")))?;
+    let status = match tokio::time::timeout(BUILD_LIMIT, child.wait()).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(fail(&format!("Xcode stopped ({e})."))),
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(fail("The build took longer than 30 minutes."));
+        }
+    };
+    let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let tail = |t: &str| t.lines().rev().take(80).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    if !status.success() {
+        return Err((setup::reason(&text), tail(&text)));
+    }
+    let products = build.join("Build/Products/Debug-iphoneos");
+    let apps: Vec<std::path::PathBuf> = std::fs::read_dir(&products)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "app") && !p.to_string_lossy().contains("Demo"))
+        .collect();
+    if apps.is_empty() {
+        return Err(("the build made no helper app.".into(), tail(&text)));
+    }
+
+    set_stage(udid, setup::Stage::Installing);
+    for app in &apps {
+        let path = app.to_string_lossy().into_owned();
+        let v = fastpilot_ios::device::devicectl_json_within(&["device", "install", "app", "--device", udid, &path], INSTALL_LIMIT_SECS).await.map_err(|e| (setup::reason(&e), e.clone()))?;
+        if let Some(why) = devicectl_error(&v) {
+            return Err((setup::reason(&why), v.to_string()));
+        }
+    }
+
+    // Start the helper once: a free Apple ID's apps start only after the person trusts the
+    // developer on the phone; it is tried again every 3 s until then (10 minutes at most).
+    set_stage(udid, setup::Stage::Starting);
+    let bundle = format!("{prefix}.runner");
+    let started = Instant::now();
+    loop {
+        let v = fastpilot_ios::device::devicectl_json_within(&["device", "process", "launch", "--device", udid, &bundle], 60).await;
+        let why = match &v {
+            Ok(v) => devicectl_error(v),
+            Err(e) => Some(e.clone()),
+        };
+        let Some(why) = why else { break };
+        if !fastpilot_ios::runner::classify(&why).is_some_and(|h| h.contains("VPN & Device Management")) {
+            return Err((setup::reason(&why), why));
+        }
+        if started.elapsed() > TRUST_LIMIT {
+            return Err(("the developer was not trusted on the iPhone within 10 minutes.".into(), why));
+        }
+        set_stage(udid, setup::Stage::Trust);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    set_stage(udid, setup::Stage::Done);
+    Ok(())
+}
+
+/// devicectl's own error in its JSON (`error`, or an outcome that is not success), in words.
+fn devicectl_error(v: &Value) -> Option<String> {
+    if v["error"].is_null() && v["info"]["outcome"].as_str().is_none_or(|o| o == "success") {
+        return None;
+    }
+    fn find(v: &Value) -> Option<String> {
+        match v {
+            Value::Object(m) => {
+                for k in ["NSLocalizedDescription", "localizedDescription", "NSLocalizedFailureReason"] {
+                    if let Some(s) = m.get(k).and_then(|x| x.as_str().map(str::to_owned).or_else(|| x["string"].as_str().map(str::to_owned))) {
+                        return Some(s);
+                    }
+                }
+                m.values().find_map(find)
+            }
+            Value::Array(a) => a.iter().find_map(find),
+            _ => None,
+        }
+    }
+    Some(find(&v["error"]).unwrap_or_else(|| format!("devicectl: {}", v["info"]["outcome"].as_str().unwrap_or("failed"))))
 }
 
 /// macOS `open` with fixed arguments (an App Store page, Xcode by its bundle id).
