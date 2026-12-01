@@ -52,7 +52,7 @@ low = prompt.lower()
 said = []
 
 # FastTest 7345 N2: "ask me for the password and then check the login": the bot runs nothing yet.
-if ("tes" in low or "login" in low) and not os.environ.get("FAKE_CHAT_NO_RUN") and "ask me for the password" not in low:
+if ("tes" in low or "login" in low or "real device" in low) and not os.environ.get("FAKE_CHAT_NO_RUN") and "ask me for the password" not in low:
     server = json.loads(opt("--mcp-config"))["mcpServers"]["fastpilot"]
     # As Claude Code does: its own environment plus the config's `env`.
     proc = subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ, **server.get("env", {})})
@@ -76,6 +76,16 @@ if ("tes" in low or "login" in low) and not os.environ.get("FAKE_CHAT_NO_RUN") a
         return not r.get("isError")
     rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake-chat", "version": "0"}})
     rpc("notifications/initialized", notify=True)
+    if "real device" in low:
+        # E17: "check my real device": a session on the plugged-in iPhone (FAKE_CHAT_IPHONE), which
+        # is not set up yet; fastpilot answers with its setup card, the bot with one sentence.
+        call("session", {"action": "start", "id": "phone1", "platform": "ios", "device": "ios-device:" + os.environ.get("FAKE_CHAT_IPHONE", "")})
+        proc.stdin.close()
+        proc.wait(timeout=10)
+        said.append("Your iPhone is connected, but it isn't ready for tests yet.")
+        emit({"type": "assistant", "message": {"content": [{"type": "text", "text": said[-1]}]}})
+        emit({"type": "result", "subtype": "success", "is_error": False, "session_id": session, "num_turns": 1, "result": said[-1], "usage": {"input_tokens": 1, "output_tokens": 1}})
+        sys.exit(0)
     ok = call("session", {"action": "start", "id": "chat1", "platform": "web", "target": os.environ.get("FAKE_CHAT_TARGET", "examples/demo/login.html")})
     if "hold the session" in low:
         # v0.7.1 FC-STOP: a test that is still running (its browser open) when the person stops it.

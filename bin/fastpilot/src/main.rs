@@ -22,6 +22,7 @@ mod jira_cli;
 mod map;
 mod models;
 mod ios_setup;
+mod iphone;
 mod github;
 mod keystore;
 mod provider;

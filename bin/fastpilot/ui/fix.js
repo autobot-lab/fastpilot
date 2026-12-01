@@ -10,12 +10,15 @@ let fixBusy = false;
 let fixTimer = null;
 let fixDetails = false;
 let lastStart = null; // the body of the last start, for Try again
+let phoneData = null; // E17: { phones, off } from /api/ios/setup
 
 async function loadFix() {
   if (fixBusy) return;
   fixBusy = true;
   try {
-    fixData = await api("/api/fix");
+    const [f, p] = await Promise.all([api("/api/fix"), window.IphoneSetup ? IphoneSetup.read().catch(() => null) : null]);
+    fixData = f;
+    phoneData = p;
   } catch (e) {
     fixData = { offers: [], job: null, error: e.message };
   }
@@ -194,6 +197,8 @@ function section() {
     if (fixData.error) body.push(UI.notice("error", "Could not read the devices: " + fixData.error));
     const busy = !!(fixData.job && fixData.job.state === "running");
     for (const l of fixData.lines || []) body.push(...lineRows(l, busy));
+    // E17: each paired iPhone with its "Set up this iPhone" card.
+    if (phoneData && window.IphoneSetup) body.push(...IphoneSetup.rows(phoneData.phones, phoneData.off && (phoneData.phones || []).length > 0));
     body.push(autostartRow());
     if (fixData.job) body.push(jobPanel(fixData.job));
   }
@@ -204,6 +209,8 @@ function section() {
 }
 
 // Each time the Device page draws (also after Check again), the offers are read again.
+window.addEventListener("iphone-setup-toggle", () => redraw());
+
 PAGES.deviceFix = () => {
   if (!fixBusy) loadFix();
   return section();

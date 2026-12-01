@@ -5,6 +5,7 @@
 
 pub mod device;
 pub mod runner;
+pub mod setup;
 pub mod usbmux;
 pub mod webinspector;
 
@@ -89,12 +90,24 @@ pub async fn device_infos() -> Vec<fastpilot_core::DeviceInfo> {
         .filter(|(_, n, _)| n.starts_with("iPhone") || n.starts_with("iPad"))
         .map(|(id, name, state)| DeviceInfo { id, kind: DeviceKind::Simulator, name, state, detail: vec![] })
         .collect();
-    let profiles = device::runner_profiles(&device::device_build_dir());
-    for d in device::list().await {
-        let mut detail = vec![format!("iOS {}", d.os_version), format!("tunnel {}", d.tunnel)];
-        match profiles.iter().filter(|p| p.devices.is_empty() || p.devices.contains(&d.udid)).map(device::days_left).min() {
-            Some(days) => detail.push(format!("runner profile {days}d left")),
-            None => detail.push("runner not built for it (fastpilot ios doctor)".into()),
+    let devices = device::list().await;
+    // E17: the same lines as the setup card; an idle connection is not mentioned (a session opens it).
+    let host = if devices.is_empty() { device::HostFacts::default() } else { device::host().await };
+    let chosen = setup::chosen_team();
+    for d in devices {
+        let mut detail = vec![format!("iOS {}", d.os_version)];
+        if !d.reachable() {
+            detail.push("not plugged in".into());
+        }
+        let c = setup::checklist(&d, &host, chosen.as_deref(), std::time::SystemTime::now());
+        if c.can_test {
+            if let Some(days) = host.profiles.iter().filter(|p| p.devices.is_empty() || p.devices.contains(&d.udid)).map(device::days_left).min() {
+                detail.push(format!("ready for tests (helper {days}d left)"));
+            }
+        } else if d.reachable() {
+            detail.push(setup::not_ready(&c));
+        } else {
+            detail.push("not set up for tests yet".into());
         }
         out.push(DeviceInfo { id: d.udid, kind: DeviceKind::IosDevice, name: d.name, state: d.pairing, detail });
     }
@@ -656,17 +669,13 @@ impl IosDriver {
     async fn start_device(udid: &str) -> std::result::Result<Self, Error> {
         let claim = Busy::claim(udid)?;
         let facts = device::list().await.into_iter().find(|d| d.udid == udid).ok_or_else(|| Error::Runner(format!("no paired device {udid} (fastpilot ios doctor)")))?;
-        let blocking: Vec<String> = device::preflight(&facts, &device::host().await, std::time::SystemTime::now())
-            .into_iter()
-            .filter(|p| p.blocking)
-            .map(|p| format!("{} (fix: {})", p.what, p.fix))
-            .collect();
-        if !blocking.is_empty() {
-            return Err(Error::Runner(format!("{udid} cannot run tests yet: {}", blocking.join("; "))));
+        // E17: the setup card's lines decide, and the answer names them without terminal fixes;
+        // Chat shows the person the card (`fastpilot ios doctor` keeps the text for a terminal).
+        let check = setup::checklist(&facts, &device::host().await, setup::chosen_team().as_deref(), std::time::SystemTime::now());
+        if !check.can_test {
+            return Err(Error::Runner(setup::not_ready(&check)));
         }
-        let xctestrun = runner::xctestrun(runner::Target::Device).ok_or_else(|| {
-            Error::Runner(format!("runner not built for devices: ios-runner/build.sh --device {udid}"))
-        })?;
+        let xctestrun = runner::xctestrun(runner::Target::Device).ok_or_else(|| Error::Runner(setup::not_ready(&check)))?;
         let tunnel = fastpilot_core::config::var("FASTPILOT_IOS_TRANSPORT").is_ok_and(|t| t == "tunnel");
         let port = runner_port(udid);
         let token = token()?;

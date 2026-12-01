@@ -1,0 +1,295 @@
+//! E17 (v0.7.6): a plugged-in real iPhone gets ready for tests with buttons, not terminal work.
+//! Before, Chat listed `sudo xcode-select`, `FASTPILOT_IOS_TEAM=<team> … ios-runner/build.sh` and
+//! asked for a bundle id, because a session start and the device list answered with those fixes.
+//! Now the Device page and Chat show one "Set up this iPhone" checklist.
+//!
+//! Everything Apple runs is a stand-in: `xcrun` (devicectl and simctl), `xcodebuild`, `security`,
+//! `defaults` (Xcode's teams) and `open`, each logging its calls. The phone is the one of E17:
+//! iOS 27.2.1, paired, plugged in with an idle connection, Developer Mode on; the Mac has Xcode 16.1
+//! (iOS SDK 18.1), no Apple ID and no helper. Nothing is sent to a real phone.
+
+#![cfg(target_os = "macos")]
+
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const UDID: &str = "00008140-000A1C2E3F45001E";
+
+const XCRUN: &str = r#"#!/bin/bash
+echo "xcrun $*" >> "$FAKE/calls.log"
+case "$1" in
+  simctl) echo '{"devices":{}}';;
+  --sdk) cat "$FAKE/sdk";;
+  devicectl)
+    [ "$2" = "--version" ] && { echo 397.24; exit 0; }
+    out=""; prev=""; for a in "$@"; do [ "$prev" = "-j" ] && out="$a"; prev="$a"; done
+    case "$2 $3" in
+      "list devices") cp "$FAKE/devices.json" "$out";;
+      "device info") echo '{"result":{"passcodeRequired":false}}' > "$out";;
+    esac;;
+esac
+exit 0
+"#;
+const XCODEBUILD: &str = "#!/bin/bash\necho \"xcodebuild $*\" >> \"$FAKE/calls.log\"\necho \"Xcode $(cat \"$FAKE/xcode\")\"\necho 'Build version 16B40'\n";
+const SECURITY: &str = "#!/bin/bash\necho \"security $*\" >> \"$FAKE/calls.log\"\necho '     0 valid identities found'\n";
+const DEFAULTS: &str = "#!/bin/bash\necho \"defaults $*\" >> \"$FAKE/calls.log\"\n[ -e \"$FAKE/teams.plist\" ] && cat \"$FAKE/teams.plist\" || { echo 'Domain com.apple.dt.Xcode does not exist' >&2; exit 1; }\n";
+const OPEN: &str = "#!/bin/bash\necho \"open $*\" >> \"$FAKE/calls.log\"\n";
+
+const DEVICES: &str = r#"{"info":{"jsonVersion":2},"result":{"devices":[{"connectionProperties":{"pairingState":"paired","tunnelState":"disconnected","transportType":"wired"},"deviceProperties":{"name":"Yogi's iPhone","osVersionNumber":"27.2.1","developerModeStatus":"enabled","ddiServicesAvailable":false},"hardwareProperties":{"platform":"iOS","udid":"00008140-000A1C2E3F45001E"}}]}}"#;
+
+const TEAMS_TWO: &str = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+<key>IDEProvisioningTeamByIdentifier</key><dict><key>4A1B-ACCOUNT</key><array>
+<dict><key>isFreeProvisioningTeam</key><true/><key>teamID</key><string>ABCDE12345</string><key>teamName</key><string>Yogi A.</string><key>teamType</key><string>Personal Team</string></dict>
+<dict><key>isFreeProvisioningTeam</key><false/><key>teamID</key><string>ZZZZZ99999</string><key>teamName</key><string>Motmaina Studio</string><key>teamType</key><string>Company</string></dict>
+</array></dict></dict></plist>"#;
+
+/// Terminal work Chat repeated in E17; none of it may reach the person now.
+const TERMINAL: &[&str] = &["sudo", "xcode-select", "build.sh", "FASTPILOT_IOS", "DEVELOPMENT_TEAM", "ios doctor"];
+
+/// The stand-in tools in `home/bin`, the state they answer from in `home/fake`.
+fn fakes(home: &Path) -> (String, std::path::PathBuf) {
+    let bin = home.join("bin");
+    let fake = home.join("fake");
+    std::fs::create_dir_all(&bin).expect("bin");
+    std::fs::create_dir_all(&fake).expect("fake");
+    for (name, text) in [("xcrun", XCRUN), ("xcodebuild", XCODEBUILD), ("security", SECURITY), ("defaults", DEFAULTS), ("open", OPEN)] {
+        std::fs::write(bin.join(name), text).expect("script");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    std::fs::write(fake.join("devices.json"), DEVICES).expect("devices");
+    std::fs::write(fake.join("sdk"), "18.1\n").expect("sdk");
+    std::fs::write(fake.join("xcode"), "16.1").expect("xcode");
+    (format!("{}:/usr/bin:/bin", bin.display()), fake)
+}
+
+struct Ui {
+    child: std::process::Child,
+    port: u16,
+    cookie: String,
+}
+impl Drop for Ui {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start(home: &Path, path: &str, fake: &Path) -> Ui {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fastpilot"))
+        .args(["ui", "--no-open"])
+        .current_dir(home)
+        .env("HOME", home)
+        .env("PATH", path)
+        .env("FAKE", fake)
+        .env("FASTPILOT_DIR", home.join("project-fastpilot"))
+        .env("FASTPILOT_KEYSTORE", "file")
+        .env("FASTPILOT_LIVE_DIR", home.join("live"))
+        .env("FASTPILOT_IOS_RUNNER_DEVICE", home.join("no-helper"))
+        .env("FASTPILOT_CLAUDE", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-claude-chat/claude"))
+        .env("FAKE_CHAT_IPHONE", UDID)
+        .env_remove("FASTPILOT_CONFIG")
+        .env_remove("FASTPILOT_ALLOW_PHYSICAL_DEVICES")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("ui");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().expect("stdout")).read_line(&mut line).expect("link");
+    let rest = line.trim().strip_prefix("http://127.0.0.1:").expect("link").to_owned();
+    let (port, code) = rest.split_once("/?code=").expect("code");
+    let port: u16 = port.parse().expect("port");
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.write_all(format!("GET /?code={code} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).expect("write");
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).expect("read");
+    let cookie = raw.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.trim().to_owned())).and_then(|c| c.split(';').next().map(str::to_owned)).expect("cookie");
+    Ui { child, port, cookie }
+}
+
+fn request(ui: &Ui, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", ui.port)).expect("connect");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len(),
+        port = ui.port,
+        cookie = ui.cookie
+    );
+    s.write_all(req.as_bytes()).expect("write");
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).expect("read");
+    let status = raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, raw.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default())
+}
+
+fn json_of(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or(Value::String(text.to_owned()))
+}
+
+fn phone(ui: &Ui) -> Value {
+    let (st, body) = request(ui, "GET", "/api/ios/setup", "");
+    assert_eq!(st, 200, "the Device page can read the iPhone's setup: {body}");
+    json_of(&body)["phones"].as_array().and_then(|p| p.iter().find(|x| x["udid"] == UDID).cloned()).unwrap_or_else(|| panic!("no phone: {body}"))
+}
+
+fn states(p: &Value) -> Vec<String> {
+    p["steps"].as_array().into_iter().flatten().map(|s| s["state"].as_str().unwrap_or("").to_owned()).collect()
+}
+
+fn calls(fake: &Path) -> String {
+    std::fs::read_to_string(fake.join("calls.log")).unwrap_or_default()
+}
+
+/// The Device page's card for the E17 phone: two buttons, two steps done (the idle connection is no
+/// problem), the helper and the app waiting; no terminal text. A button does only what it shows; a
+/// second team is a list, and the pick is remembered after a restart.
+#[test]
+fn the_device_page_sets_up_the_iphone_with_buttons() {
+    let home = std::env::temp_dir().join(format!("fdd-device-e17-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let (path, fake) = fakes(&home);
+    let ui = start(&home, &path, &fake);
+
+    let p = phone(&ui);
+    assert_eq!((p["name"].as_str(), p["os"].as_str(), p["plugged_in"].as_bool()), (Some("Yogi's iPhone"), Some("27.2.1"), Some(true)), "{p}");
+    assert_eq!(states(&p), ["todo", "done", "done", "todo", "waiting", "waiting"], "{p}");
+    assert_eq!(p["done"], 2);
+    let step = |n: usize| p["steps"][n - 1].clone();
+    assert_eq!(step(1)["text"], "Xcode 16.1 can't test iOS 27.2. Update Xcode in the App Store. It is a big download. If the App Store says it needs a newer macOS, update macOS first.");
+    assert_eq!((step(1)["button"]["label"].as_str(), step(1)["button"]["opens"].as_bool()), (Some("Open App Store"), Some(true)));
+    assert_eq!(step(2)["text"], "Yogi's iPhone trusts this Mac.");
+    assert_eq!((step(4)["button"]["label"].as_str(), step(4)["text"].as_str()), (Some("Open Xcode Settings"), Some("Sign in with your Apple ID in Xcode. A free account is fine.")));
+    assert_eq!((step(5)["button"]["label"].as_str(), step(5)["text"].as_str()), (Some("Install helper on iPhone"), Some("Finish the steps above first.")));
+    let text = p.to_string();
+    for word in TERMINAL {
+        assert!(!text.contains(word), "{word}: {text}");
+    }
+    // Reading the card asks the phone nothing (no lock state, no connection opened).
+    assert!(!calls(&fake).contains("device info"), "{}", calls(&fake));
+
+    // Buttons: only what the card shows now, only for a listed phone.
+    let post = |body: Value| {
+        let (st, text) = request(&ui, "POST", "/api/ios/setup", &body.to_string());
+        (st, json_of(&text))
+    };
+    let (st, r) = post(json!({ "udid": UDID, "action": "open_app_store" }));
+    assert_eq!(st, 200, "{r}");
+    assert!(calls(&fake).contains("open macappstore://apps.apple.com/app/xcode/id497799835"), "{}", calls(&fake));
+    let (st, r) = post(json!({ "udid": UDID, "action": "install_helper" }));
+    assert_eq!(st, 409, "the helper waits for steps 1 and 4: {r}");
+    let (st, r) = post(json!({ "udid": "00008110-FFFFFFFFFFFFFFFF", "action": "open_app_store" }));
+    assert_eq!(st, 404, "{r}");
+    let (st, r) = post(json!({ "udid": UDID, "action": "open_url", "url": "https://example.com" }));
+    assert_eq!(st, 409, "{r}");
+    assert_eq!(calls(&fake).matches("open ").count(), 1, "{}", calls(&fake));
+
+    // The person updates Xcode and signs in with two teams: each line turns by itself; a list.
+    std::fs::write(fake.join("sdk"), "27.1\n").expect("sdk");
+    std::fs::write(fake.join("xcode"), "27.1").expect("xcode");
+    std::fs::write(fake.join("teams.plist"), TEAMS_TWO).expect("teams");
+    std::thread::sleep(Duration::from_secs(3));
+    let p = phone(&ui);
+    assert_eq!(states(&p), ["done", "done", "done", "todo", "waiting", "waiting"], "{p}");
+    assert_eq!(p["steps"][0]["text"], "Xcode 27.1 can test iOS 27.2.");
+    let names: Vec<&str> = p["steps"][3]["teams"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, ["Yogi A. (Personal Team)", "Motmaina Studio"], "{p}");
+    assert!(!p.to_string().contains("4A1B-ACCOUNT"), "the Apple ID account is not shown");
+    let (st, r) = post(json!({ "udid": UDID, "action": "pick_team", "team": "NOT-A-TEAM" }));
+    assert_eq!(st, 409, "{r}");
+    let (st, r) = post(json!({ "udid": UDID, "action": "pick_team", "team": "ZZZZZ99999" }));
+    assert_eq!((st, r["ok"].as_str()), (200, Some("Using Motmaina Studio.")), "{r}");
+    drop(ui);
+
+    let ui = start(&home, &path, &fake);
+    let p = phone(&ui);
+    assert_eq!(states(&p), ["done", "done", "done", "done", "todo", "waiting"], "remembered after a restart: {p}");
+    assert_eq!(p["steps"][3]["text"], "Using Motmaina Studio.");
+    assert_eq!(p["steps"][4]["button"]["action"], "install_helper");
+
+    // The page has the card's script.
+    let (st, js) = request(&ui, "GET", "/assets/iphone.js", "");
+    assert!(st == 200 && js.contains("Set up this iPhone"), "{st}");
+    let (_, index) = request(&ui, "GET", "/", "");
+    assert!(index.contains("/assets/iphone.js"), "the page loads it");
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// "check my real device" in Chat: the session start on the phone answers with what is left to do
+/// and no terminal fix, and fastpilot puts the setup card for that phone under the bot's sentence.
+#[test]
+fn chat_shows_the_setup_card_not_terminal_commands() {
+    let home = std::env::temp_dir().join(format!("fdd-device-e17-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let (path, fake) = fakes(&home);
+    let ui = start(&home, &path, &fake);
+    let (st, body) = request(&ui, "POST", "/api/chat", &json!({ "message": "check my real device" }).to_string());
+    assert_eq!(st, 200, "{body}");
+    let until = Instant::now() + Duration::from_secs(90);
+    let chat = loop {
+        let v = json_of(&request(&ui, "GET", "/api/chat", "").1);
+        if v["busy"] == false {
+            break v;
+        }
+        assert!(Instant::now() < until, "the bot did not finish: {v}");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let bot = chat["messages"].as_array().and_then(|m| m.iter().rev().find(|m| m["role"] == "bot")).cloned().expect("bot message");
+    let cards: Vec<&Value> = bot["proposals"].as_array().into_iter().flatten().filter(|p| p["kind"] == "iphone_setup").collect();
+    assert_eq!(cards.len(), 1, "one setup card: {bot}");
+    assert_eq!((cards[0]["udid"].as_str(), cards[0]["title"].as_str()), (Some(UDID), Some("Set up this iPhone")), "{bot}");
+    // What the session start told the bot (the tool's answer, as the fake logged the turn's steps).
+    let said = bot.to_string();
+    for word in TERMINAL {
+        assert!(!said.contains(word), "{word}: {said}");
+    }
+    assert!(calls(&fake).contains("devicectl list devices"), "the phone was looked up: {}", calls(&fake));
+    assert!(!calls(&fake).contains("xcodebuild test"), "no session started on the phone: {}", calls(&fake));
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What the bot reads when it starts a session on the phone (the answer Chat repeated in E17): the
+/// lines still to do and that fastpilot shows the card; no command, variable or bundle id to type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_on_the_phone_names_the_steps_not_commands() {
+    use rmcp::ServiceExt;
+    use rmcp::model::CallToolRequestParams;
+    use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
+    let home = std::env::temp_dir().join(format!("fdd-device-e17-mcp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let (path, fake) = fakes(&home);
+    let (h2, f2) = (home.clone(), fake.clone());
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fastpilot")).configure(move |c| {
+        c.arg("mcp").current_dir(ROOT).env("HOME", &h2).env("PATH", &path).env("FAKE", &f2).env("FASTPILOT_IOS_RUNNER_DEVICE", h2.join("no-helper")).env("FASTPILOT_LIVE_DIR", h2.join("live")).env_remove("FASTPILOT_CONFIG").env_remove("FASTPILOT_ALLOW_PHYSICAL_DEVICES");
+    });
+    let client = ().serve(TokioChildProcess::new(cmd).expect("spawn")).await.expect("initialize");
+    let call = |args: Value| {
+        let client = client.peer().clone();
+        async move {
+            let r = client.call_tool(CallToolRequestParams::new("session").with_arguments(args.as_object().cloned().unwrap_or_default())).await.expect("call");
+            let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<Vec<_>>().join("\n");
+            (r.is_error == Some(true), text)
+        }
+    };
+    let (failed, text) = call(json!({ "action": "start", "id": "phone1", "platform": "ios", "device": format!("ios-device:{UDID}") })).await;
+    assert!(failed, "{text}");
+    assert!(text.contains(&format!("setup needed: the iPhone {UDID} is not ready for tests (to do: Xcode can test this iPhone; Signed in with an Apple ID; fastpilot helper on the iPhone)")), "{text}");
+    assert!(text.contains("\"Set up this iPhone\" card"), "{text}");
+    for word in TERMINAL {
+        assert!(!text.contains(word), "{word}: {text}");
+    }
+    // The device list says the same, without "tunnel disconnected" (an idle connection).
+    let (_, list) = call(json!({ "action": "devices" })).await;
+    assert!(list.contains(&format!("setup needed: the iPhone {UDID}")) && !list.contains("tunnel") && !list.contains("ios doctor"), "{list}");
+    assert!(!calls(&fake).contains("xcodebuild test"), "nothing was started on the phone: {}", calls(&fake));
+    client.cancel().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&home);
+}
