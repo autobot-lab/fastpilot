@@ -122,11 +122,15 @@ pub fn runner_profiles(build: &Path) -> Vec<Profile> {
 pub struct HostFacts {
     pub devicectl: bool,
     pub xcodebuild: bool,
+    /// `xcodebuild -version`: "16.1".
+    pub xcode: Option<String>,
     /// `xcrun --sdk iphoneos --show-sdk-version`.
     pub sdk: Option<String>,
     pub identities: usize,
     pub runner_built: bool,
     pub profiles: Vec<Profile>,
+    /// E17: the signing teams Xcode knows (Settings › Accounts).
+    pub teams: Vec<crate::setup::Team>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -289,14 +293,24 @@ pub async fn list() -> Vec<DeviceFacts> {
 
 pub async fn host() -> HostFacts {
     let devicectl = run("xcrun", &["devicectl", "--version"]).await.is_some();
-    let xcodebuild = run("xcodebuild", &["-version"]).await.is_some();
+    let version = run("xcodebuild", &["-version"]).await;
+    let xcodebuild = version.is_some();
+    let xcode = version.as_deref().and_then(|v| v.lines().next()).and_then(|l| l.strip_prefix("Xcode ")).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let sdk = run("xcrun", &["--sdk", "iphoneos", "--show-sdk-version"]).await.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let identities = run("security", &["find-identity", "-v", "-p", "codesigning"])
         .await
         .map(|s| s.lines().filter(|l| l.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit()) && l.contains('"')).count())
         .unwrap_or(0);
     let profiles = runner_profiles(&device_build_dir());
-    HostFacts { devicectl, xcodebuild, sdk, identities, runner_built: !profiles.is_empty(), profiles }
+    // E17: Xcode's own record of the Apple IDs signed in (`defaults`, so a test can stand in for it).
+    let teams = run("defaults", &["export", "com.apple.dt.Xcode", "-"]).await.map(|x| crate::setup::parse_teams(x.as_bytes())).unwrap_or_default();
+    HostFacts { devicectl, xcodebuild, xcode, sdk, identities, runner_built: !profiles.is_empty(), profiles, teams }
+}
+
+/// Paired phones as `devicectl list devices` has them, without asking each phone anything (no lock
+/// state): what the setup card checks every few seconds, so it never opens a connection to a phone.
+pub async fn list_quiet() -> Result<Vec<DeviceFacts>, String> {
+    devicectl_json(&["list", "devices"]).await.map(|v| parse_devices(&v))
 }
 
 pub fn days_left(p: &Profile) -> u64 {

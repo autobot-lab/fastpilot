@@ -61,7 +61,7 @@ pub fn classify(output: &str) -> Option<&'static str> {
     } else if o.contains("maximum number of installed apps") || o.contains("maximum number of apps") {
         "a free Apple ID allows 3 apps signed by you per device: delete one of them from the phone"
     } else if (o.contains("profile") && o.contains("expired")) || o.contains("no profile") || o.contains("no provisioning profile") {
-        "the signing profile expired (free profiles last 7 days): run ios-runner/build.sh --device <udid> again"
+        "the helper expired (free Apple IDs: 7 days): Device page › Set up this iPhone › Reinstall helper"
     } else if o.contains("developer mode") {
         "Settings → Privacy & Security → Developer Mode → on, then restart the phone"
     } else if o.match_indices("locked").any(|(i, _)| !o[..i].ends_with("un")) {
@@ -70,7 +70,7 @@ pub fn classify(output: &str) -> Option<&'static str> {
         .iter()
         .any(|p| o.contains(p))
     {
-        "this Xcode is too old for the device's iOS: install the matching Xcode and xcode-select it"
+        "this Xcode is too old for the iPhone's iOS: Device page › Set up this iPhone shows how to update it"
     } else {
         return None;
     })
@@ -138,7 +138,7 @@ mod tests {
         assert!(classify("Developer Mode disabled").is_some());
         assert!(classify("Device is locked").is_some_and(|h| h.contains("unlock")));
         assert_eq!(classify("device unlocked; Xcode 26.0 build version 17A324"), None, "neither locked nor an Xcode mismatch");
-        assert!(classify("iPhone is running iOS 26.6.1, which is not supported by this version of Xcode").is_some_and(|h| h.contains("matching Xcode")));
+        assert!(classify("iPhone is running iOS 26.6.1, which is not supported by this version of Xcode").is_some_and(|h| h.contains("too old")));
         assert_eq!(classify("** TEST EXECUTE SUCCEEDED **"), None);
     }
 }

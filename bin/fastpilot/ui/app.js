@@ -1780,7 +1780,20 @@ function startCard(p) {
     h("div", { class: "prop-body" }, p.note ? h("p", { class: "s" }, p.note) : null, h("div", { class: "btns" }, btn), state));
 }
 
+// E17: fastpilot's "Set up this iPhone" card. Only the newest one in a chat is live (it reads the
+// phone every few seconds); older ones fold to one line that points to it (F10).
+let iphoneLive = null;
+function iphoneCard(p) {
+  if (!window.IphoneSetup || !p.udid) return null;
+  if (p.id !== iphoneLive) {
+    return h("div", { class: "prop iphone-old", "data-pid": String(p.id) },
+      IphoneSetup.folded(() => document.querySelector(`.prop[data-pid="${iphoneLive}"]`)?.scrollIntoView({ block: "center" })));
+  }
+  return h("div", { class: "prop iphone-card", "data-pid": String(p.id) }, IphoneSetup.card(p.udid));
+}
+
 function proposalCard(p) {
+  if (p.kind === "iphone_setup") return iphoneCard(p);
   if (RESULT_KINDS.has(p.kind) && p.status !== "pending") return resultLine(p);
   if (p.kind === "pick_app" && p.status === "pending") return pickCard(p);
   if (p.kind === "start_device" && p.status === "pending") return startCard(p);
@@ -2192,6 +2205,7 @@ function renderChat() {
     // FC4 empty state: a greeting and the box. No suggestions.
     log.replaceChildren(h("li", { class: "hero2" }, h("h2", {}, chatAgent === "new" ? "What should this agent test?" : "What should I test?"), h("p", { class: "sub" }, HINT.empty)));
   } else {
+    iphoneLive = msgs.flatMap((m) => m.proposals || []).filter((p) => p.kind === "iphone_setup").map((p) => p.id).pop() || null;
     log.replaceChildren(...msgs.map((m, i) => chatMsg(m, i === msgs.length - 1)), ...queued.map(queuedMsg));
     // After the answer ended, the removed one's line stays without Undo.
     if (gone) log.append(h("li", { class: "msg bot resl" }, h("div", { class: "res mu", role: "status" }, h("span", { class: "rt" }, "Removed a queued message."))));

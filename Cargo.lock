@@ -468,6 +468,7 @@ dependencies = [
  "fastpilot-android",
  "fastpilot-core",
  "plist",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

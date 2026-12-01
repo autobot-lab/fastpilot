@@ -303,6 +303,7 @@ pub fn router(state: Arc<Ui>) -> Router {
         .route("/api/browsers", get(browsers_api).post(browsers_change))
         .route("/api/doctor", get(doctor_api))
         .route("/api/fix", get(crate::fix::api_state).post(crate::fix::api_change))
+        .route("/api/ios/setup", get(crate::iphone::api_state).post(crate::iphone::api_change))
         .route("/api/integrations", get(integrations_api))
         .route("/api/apps", get(apps_list).post(apps_change))
         .route("/api/secrets", get(secrets_list).post(secrets_change))
@@ -1859,6 +1860,7 @@ fn static_file(path: &str) -> Option<(&'static str, &'static [u8])> {
         "history.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/history.js")),
         "memory.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/memory.js")),
         "fix.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/fix.js")),
+        "iphone.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/iphone.js")),
         "apps.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/apps.js")),
         "map.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/map.js")),
         "models.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/models.js")),

@@ -1,0 +1,405 @@
+//! E17 (v0.7.6): "Set up this iPhone", the checklist that gets a plugged-in iPhone ready for tests
+//! with buttons. It replaces the terminal fixes `preflight` gives (`sudo xcode-select`, a team id,
+//! `FASTPILOT_IOS_TEAM=… build.sh`, a typed bundle id): every line is done, a button, or one plain
+//! instruction for what only Apple's own apps can do. Built from the same facts as `preflight`
+//! (`devicectl`, `xcodebuild`, the runner's profiles) plus the teams Xcode knows; pure, so the
+//! Device page, Chat's card and a session start all show the same lines.
+
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use serde::Serialize;
+
+use crate::device::{DeviceFacts, HostFacts};
+
+/// A signing team Xcode knows (Xcode › Settings › Accounts), read from Xcode's own settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Team {
+    pub id: String,
+    /// As people see it: "Yogi A. (Personal Team)", "Motmaina Studio".
+    pub name: String,
+    /// A free Apple ID (Personal Team): its helper lasts 7 days.
+    pub free: bool,
+}
+
+/// The teams in `defaults export com.apple.dt.Xcode -` (XML): `IDEProvisioningTeamByIdentifier`
+/// (Xcode 15 and later) or `IDEProvisioningTeams` (older), each `{account: [{teamID, teamName,
+/// teamType, isFreeProvisioningTeam}]}`. Only the team id, its name and whether it is free are kept;
+/// the account (an email address) is never read out.
+pub fn parse_teams(xml: &[u8]) -> Vec<Team> {
+    let Ok(v) = plist::from_bytes::<plist::Value>(xml) else { return vec![] };
+    let Some(d) = v.as_dictionary() else { return vec![] };
+    let mut out: Vec<Team> = Vec::new();
+    for key in ["IDEProvisioningTeamByIdentifier", "IDEProvisioningTeams"] {
+        for teams in d.get(key).and_then(plist::Value::as_dictionary).into_iter().flat_map(|a| a.values()) {
+            for t in teams.as_array().into_iter().flatten().filter_map(plist::Value::as_dictionary) {
+                let s = |k: &str| t.get(k).and_then(plist::Value::as_string).unwrap_or("").trim().to_owned();
+                let id = s("teamID");
+                if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) || out.iter().any(|x| x.id == id) {
+                    continue;
+                }
+                let free = match t.get("isFreeProvisioningTeam") {
+                    Some(plist::Value::Boolean(b)) => *b,
+                    Some(plist::Value::Integer(i)) => i.as_signed() == Some(1),
+                    _ => s("teamType") == "Personal Team",
+                };
+                let name = match (s("teamName"), free) {
+                    (n, _) if n.is_empty() => id.clone(),
+                    (n, true) if !n.contains("Personal Team") => format!("{n} (Personal Team)"),
+                    (n, _) => n,
+                };
+                out.push(Team { id, name, free });
+            }
+        }
+    }
+    out
+}
+
+/// Where fastpilot keeps what it set up for real iPhones (`~/.fastpilot/ios`), next to its settings.
+pub fn dir() -> PathBuf {
+    fastpilot_core::config::path().parent().map(std::path::Path::to_path_buf).unwrap_or_else(std::env::temp_dir).join("ios")
+}
+
+/// The team the person picked when Xcode knows several (`ios/setup.json`, remembered).
+pub fn chosen_team() -> Option<String> {
+    let text = std::fs::read_to_string(dir().join("setup.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v["team"].as_str().map(str::to_owned).filter(|t| !t.is_empty())
+}
+
+/// Remember the team the person picked; only one Xcode knows.
+pub fn choose_team(teams: &[Team], id: &str) -> Result<String, String> {
+    let team = teams.iter().find(|t| t.id == id).ok_or("Xcode does not know this team. Pick one from the list.")?;
+    let path = dir().join("setup.json");
+    let mut v: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    v["team"] = serde_json::Value::String(team.id.clone());
+    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, v.to_string()).map_err(|e| e.to_string())?;
+    Ok(format!("Using {}.", team.name))
+}
+
+/// The team the helper is signed with: the picked one, else the only one; `None` until there is one.
+pub fn team<'a>(teams: &'a [Team], chosen: Option<&str>) -> Option<&'a Team> {
+    chosen.and_then(|c| teams.iter().find(|t| t.id == c)).or_else(|| if teams.len() == 1 { teams.first() } else { None })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Done,
+    /// The person does this step now: a button, or one instruction.
+    Todo,
+    Working,
+    Problem,
+    /// Done, but needs attention soon (the helper stops working tomorrow).
+    Soon,
+    /// Greyed: the steps above come first.
+    Waiting,
+}
+
+/// A button of a line. `action` is what the page posts (`/api/ios/setup`); `opens`: it opens
+/// another app (App Store, Xcode), shown with ↗.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Button {
+    pub label: String,
+    pub action: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub opens: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Step {
+    /// 1 to 6.
+    pub n: u8,
+    pub title: &'static str,
+    pub state: State,
+    /// In red and bold before `text` (a problem): "The helper expired."
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub text: String,
+    /// One more line in small text (a hint for a step people get stuck on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub button: Option<Button>,
+    /// Step 4 with several teams: the list to pick from.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub teams: Vec<Team>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Checklist {
+    pub udid: String,
+    /// The phone's own name ("Yogi's iPhone").
+    pub name: String,
+    pub os: String,
+    /// Plugged in (or reachable on the network after pairing).
+    pub plugged_in: bool,
+    pub steps: Vec<Step>,
+    /// Lines done (a "soon" line counts as done).
+    pub done: usize,
+    /// Steps 1 to 5 are done: a session can start on this phone.
+    pub can_test: bool,
+    /// All six lines are done.
+    pub ready: bool,
+}
+
+/// Major and minor ("27.2.1" → "27.2").
+fn short(v: &str) -> String {
+    v.split('.').take(2).collect::<Vec<_>>().join(".")
+}
+
+fn major(v: &str) -> Option<u32> {
+    v.split('.').next()?.trim().parse().ok()
+}
+
+fn step(n: u8, title: &'static str, state: State, text: impl Into<String>) -> Step {
+    Step { n, title, state, why: None, text: text.into(), hint: None, button: None, teams: vec![] }
+}
+
+fn button(label: &str, action: &'static str, opens: bool) -> Option<Button> {
+    Some(Button { label: label.into(), action, opens })
+}
+
+const WAIT: &str = "Finish the steps above first.";
+pub const XCODE: &str = "Xcode can test this iPhone";
+pub const TRUST: &str = "iPhone trusted and unlocked";
+pub const DEV_MODE: &str = "Developer Mode is on";
+pub const APPLE_ID: &str = "Signed in with an Apple ID";
+pub const HELPER: &str = "fastpilot helper on the iPhone";
+pub const APP: &str = "App to test";
+
+/// The six lines for phone `d` on this Mac, in fix order. Lines 1–4 are live in any order; 5 and
+/// 6 wait for them. An idle connection is not a problem: `devicectl` and `xcodebuild` open it when
+/// a session starts (only "unavailable", not plugged in, is).
+pub fn checklist(d: &DeviceFacts, h: &HostFacts, chosen: Option<&str>, now: SystemTime) -> Checklist {
+    let os = short(&d.os_version);
+    let xcode_name = h.xcode.as_deref().map(|v| format!("Xcode {v}")).unwrap_or_else(|| "This Xcode".into());
+    let mut steps = Vec::new();
+
+    // 1. Xcode new enough for the phone's iOS.
+    let sdk_ok = matches!((h.sdk.as_deref().and_then(major), major(&d.os_version)), (Some(s), Some(o)) if s >= o);
+    let xcode_step = if !h.devicectl || !h.xcodebuild {
+        Step { button: button("Open App Store", "open_app_store", true), ..step(1, XCODE, State::Todo, "Install Xcode from the App Store. It is a big download. If the App Store says it needs a newer macOS, update macOS first.") }
+    } else if h.sdk.is_none() {
+        step(1, XCODE, State::Todo, format!("{xcode_name} has no iPhone platform yet. Open Xcode once and let it finish installing."))
+    } else if !sdk_ok && major(&d.os_version).is_some() {
+        Step {
+            button: button("Open App Store", "open_app_store", true),
+            ..step(1, XCODE, State::Todo, format!("{xcode_name} can't test iOS {os}. Update Xcode in the App Store. It is a big download. If the App Store says it needs a newer macOS, update macOS first."))
+        }
+    } else {
+        step(1, XCODE, State::Done, format!("{xcode_name} can test iOS {os}."))
+    };
+    let xcode_done = xcode_step.state == State::Done;
+    steps.push(xcode_step);
+
+    // 2. Trusted and unlocked (the lock is known only where it was asked, at a session start).
+    steps.push(if !d.reachable() {
+        step(2, TRUST, State::Todo, "Plug in your iPhone with a cable, unlock it and tap Trust.")
+    } else if d.pairing != "paired" || d.locked == Some(true) {
+        step(2, TRUST, State::Todo, "Unlock your iPhone and tap Trust.")
+    } else {
+        step(2, TRUST, State::Done, format!("{} trusts this Mac.", d.name))
+    });
+
+    // 3. Developer Mode (the switch may only show once a working Xcode has seen the phone).
+    steps.push(if d.developer_mode.as_deref() == Some("enabled") {
+        step(3, DEV_MODE, State::Done, "Developer Mode is on.")
+    } else {
+        Step {
+            hint: (!xcode_done).then(|| "No Developer Mode switch? Finish step 1 first. It appears after Xcode has connected to the iPhone.".to_owned()),
+            ..step(3, DEV_MODE, State::Todo, "On the iPhone: Settings › Privacy & Security › Developer Mode. Turn it on, then restart the iPhone.")
+        }
+    });
+
+    // 4. An Apple ID in Xcode: one team is used, several are a list to pick from once.
+    let signer = team(&h.teams, chosen);
+    steps.push(match signer {
+        Some(t) => step(4, APPLE_ID, State::Done, format!("Using {}.", t.name)),
+        None if h.teams.is_empty() => Step { button: button("Open Xcode Settings", "open_xcode", true), ..step(4, APPLE_ID, State::Todo, "Sign in with your Apple ID in Xcode. A free account is fine.") },
+        None => Step { button: button("Use this team", "pick_team", false), teams: h.teams.clone(), ..step(4, APPLE_ID, State::Todo, "Which team should fastpilot use? It is remembered.") },
+    });
+
+    // 5. The helper (the runner's host app), signed with that team, for this phone.
+    let before = steps.iter().all(|s| s.state == State::Done);
+    let mine: Vec<Duration> = h.profiles.iter().filter(|p| p.devices.is_empty() || p.devices.contains(&d.udid)).map(|p| p.left(now)).collect();
+    let install = || button("Install helper on iPhone", "install_helper", false);
+    steps.push(if !before {
+        Step { button: install(), ..step(5, HELPER, State::Waiting, WAIT) }
+    } else if mine.is_empty() {
+        Step { button: install(), ..step(5, HELPER, State::Todo, "A small helper app lets fastpilot tap and read this iPhone. It is signed with your Apple ID and installed on this iPhone only.") }
+    } else if mine.iter().any(Duration::is_zero) {
+        Step { why: Some("The helper expired.".into()), button: button("Reinstall helper", "install_helper", false), ..step(5, HELPER, State::Problem, "Reinstall it to test on this iPhone.") }
+    } else if mine.iter().any(|l| *l < Duration::from_secs(24 * 3600)) {
+        Step { button: button("Reinstall helper", "install_helper", false), ..step(5, HELPER, State::Soon, "The helper stops working tomorrow.") }
+    } else {
+        let free = signer.is_some_and(|t| t.free);
+        step(5, HELPER, State::Done, if free { "The helper is on the iPhone. Free Apple ID: it stops working after 7 days, and fastpilot tells you before that." } else { "The helper is on the iPhone." })
+    });
+
+    // 6. Which app to test: picked from the phone's own list (E17 PR 3).
+    let can_test = steps.iter().all(|s| matches!(s.state, State::Done | State::Soon));
+    steps.push(if can_test { step(6, APP, State::Todo, "Pick the app on this iPhone that fastpilot should test.") } else { step(6, APP, State::Waiting, WAIT) });
+
+    let done = steps.iter().filter(|s| matches!(s.state, State::Done | State::Soon)).count();
+    Checklist { udid: d.udid.clone(), name: d.name.clone(), os: d.os_version.clone(), plugged_in: d.reachable(), ready: done == steps.len(), done, can_test, steps }
+}
+
+/// What a session start says when the phone is not ready, for the person through Chat: the lines
+/// still to do, and that fastpilot shows the card. It starts with the marker Chat turns into the
+/// card; never a terminal command, a variable or a bundle id to type.
+pub fn not_ready(c: &Checklist) -> String {
+    let todo: Vec<&str> = c.steps.iter().filter(|s| s.n <= 5 && !matches!(s.state, State::Done | State::Soon)).map(|s| s.title).collect();
+    format!(
+        "{MARK}{} is not ready for tests (to do: {}). fastpilot shows the person a \"Set up this iPhone\" card below your answer and on the Device page, with a button or one instruction for each step, and checks it again by itself. Say so in one sentence: do not give terminal commands, environment variables or build steps, and do not ask for a bundle id.",
+        c.udid,
+        todo.join("; ")
+    )
+}
+
+/// The start of `not_ready` (and of the `devices` line of a phone that is not set up).
+pub const MARK: &str = "setup needed: the iPhone ";
+
+/// The phone ids in a fastpilot tool's answer that say `MARK`, at most two.
+pub fn marked(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(MARK).skip(1) {
+        let id: String = part.chars().take_while(|c| c.is_ascii_hexdigit() || *c == '-').collect();
+        if (8..=40).contains(&id.len()) && !out.contains(&id) && out.len() < 2 {
+            out.push(id);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::{Profile, at, parse_devices};
+
+    const TEAMS_ONE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+<key>IDEProvisioningTeamByIdentifier</key><dict><key>4A1B-ACCOUNT</key><array><dict>
+<key>isFreeProvisioningTeam</key><true/><key>teamID</key><string>ABCDE12345</string>
+<key>teamName</key><string>Yogi A.</string><key>teamType</key><string>Personal Team</string></dict></array></dict>
+<key>SomethingElse</key><string>x</string></dict></plist>"#;
+
+    const TEAMS_TWO: &str = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+<key>IDEProvisioningTeams</key><dict><key>someone@example.com</key><array>
+<dict><key>isFreeProvisioningTeam</key><integer>1</integer><key>teamID</key><string>ABCDE12345</string><key>teamName</key><string>Yogi A. (Personal Team)</string></dict>
+<dict><key>isFreeProvisioningTeam</key><integer>0</integer><key>teamID</key><string>ZZZZZ99999</string><key>teamName</key><string>Motmaina Studio</string><key>teamType</key><string>Company</string></dict>
+<dict><key>teamID</key><string>bad id; rm</string><key>teamName</key><string>Not an id</string></dict>
+</array></dict></dict></plist>"#;
+
+    /// The phone of E17: iOS 27.2.1, paired, plugged in with an idle connection, Developer Mode on.
+    fn phone() -> DeviceFacts {
+        DeviceFacts {
+            udid: "00008140-000A1C2E3F45001E".into(),
+            name: "Yogi's iPhone".into(),
+            os_version: "27.2.1".into(),
+            pairing: "paired".into(),
+            tunnel: "disconnected".into(),
+            developer_mode: Some("enabled".into()),
+            ddi: Some(false),
+            locked: None,
+        }
+    }
+
+    /// The Mac of E17: Xcode 16.1 (iOS SDK 18.1), no Apple ID, no helper.
+    fn mac() -> HostFacts {
+        HostFacts { devicectl: true, xcodebuild: true, xcode: Some("16.1".into()), sdk: Some("18.1".into()), ..HostFacts::default() }
+    }
+
+    fn states(c: &Checklist) -> Vec<State> {
+        c.steps.iter().map(|s| s.state).collect()
+    }
+
+    #[test]
+    fn teams_come_from_xcode_without_the_account() {
+        let one = parse_teams(TEAMS_ONE.as_bytes());
+        assert_eq!(one, vec![Team { id: "ABCDE12345".into(), name: "Yogi A. (Personal Team)".into(), free: true }]);
+        let two = parse_teams(TEAMS_TWO.as_bytes());
+        assert_eq!(two.iter().map(|t| (t.id.as_str(), t.name.as_str(), t.free)).collect::<Vec<_>>(), vec![("ABCDE12345", "Yogi A. (Personal Team)", true), ("ZZZZZ99999", "Motmaina Studio", false)]);
+        assert!(!format!("{two:?}").contains("example.com"), "the account is never kept");
+        assert!(parse_teams(b"not a plist").is_empty());
+        assert_eq!(team(&one, None).map(|t| t.id.as_str()), Some("ABCDE12345"), "one team: used without a question");
+        assert_eq!(team(&two, None), None, "two teams: the person picks");
+        assert_eq!(team(&two, Some("ZZZZZ99999")).map(|t| t.name.as_str()), Some("Motmaina Studio"));
+        assert_eq!(team(&two, Some("GONE")), None, "a team Xcode no longer knows is not used");
+    }
+
+    /// E17: what the user's Mac and phone show today. Xcode too old and no Apple ID are buttons, the
+    /// idle connection and Developer Mode are done, the helper and the app wait; no terminal text.
+    #[test]
+    fn the_e17_phone_gets_buttons_not_commands() {
+        let c = checklist(&phone(), &mac(), None, at(0));
+        assert_eq!(states(&c), vec![State::Todo, State::Done, State::Done, State::Todo, State::Waiting, State::Waiting]);
+        assert_eq!((c.done, c.can_test, c.ready), (2, false, false));
+        assert_eq!(c.steps[0].text, "Xcode 16.1 can't test iOS 27.2. Update Xcode in the App Store. It is a big download. If the App Store says it needs a newer macOS, update macOS first.");
+        assert_eq!(c.steps[0].button.as_ref().map(|b| (b.label.as_str(), b.action, b.opens)), Some(("Open App Store", "open_app_store", true)));
+        assert_eq!(c.steps[1].text, "Yogi's iPhone trusts this Mac.", "an idle connection is not a problem");
+        assert_eq!(c.steps[3].button.as_ref().map(|b| b.action), Some("open_xcode"));
+        assert_eq!(c.steps[4].button.as_ref().map(|b| b.label.as_str()), Some("Install helper on iPhone"), "shown greyed while it waits");
+        let all = serde_json::to_string(&c).expect("json") + &not_ready(&c);
+        for word in ["sudo", "xcode-select", "build.sh", "FASTPILOT_", "DEVELOPMENT_TEAM", "bundle id of", "ios doctor"] {
+            assert!(!all.contains(word), "{word} in {all}");
+        }
+        assert!(not_ready(&c).starts_with("setup needed: the iPhone 00008140-000A1C2E3F45001E is not ready for tests (to do: Xcode can test this iPhone; Signed in with an Apple ID; fastpilot helper on the iPhone)."), "{}", not_ready(&c));
+        assert_eq!(marked(&format!("run failed: {}", not_ready(&c))), vec!["00008140-000A1C2E3F45001E".to_owned()]);
+    }
+
+    #[test]
+    fn each_line_moves_on_by_itself() {
+        let d = phone();
+        // Not plugged in, Developer Mode off, Xcode missing.
+        let away = DeviceFacts { tunnel: "unavailable".into(), developer_mode: Some("disabled".into()), ..d.clone() };
+        let none = HostFacts::default();
+        let c = checklist(&away, &none, None, at(0));
+        assert_eq!(states(&c)[..4], [State::Todo, State::Todo, State::Todo, State::Todo]);
+        assert!(c.steps[0].text.starts_with("Install Xcode from the App Store."));
+        assert_eq!(c.steps[1].text, "Plug in your iPhone with a cable, unlock it and tap Trust.");
+        assert!(c.steps[2].hint.as_deref().is_some_and(|h| h.contains("Finish step 1 first")));
+        assert!(!c.plugged_in);
+        // A locked phone (known at a session start).
+        let locked = DeviceFacts { locked: Some(true), ..d.clone() };
+        assert_eq!(checklist(&locked, &mac(), None, at(0)).steps[1].text, "Unlock your iPhone and tap Trust.");
+
+        // Xcode 27 and one free team: the helper is the next click.
+        let one = parse_teams(TEAMS_ONE.as_bytes());
+        let newer = HostFacts { xcode: Some("27.1".into()), sdk: Some("27.1".into()), teams: one.clone(), ..mac() };
+        let c = checklist(&d, &newer, None, at(0));
+        assert_eq!(states(&c), vec![State::Done, State::Done, State::Done, State::Done, State::Todo, State::Waiting]);
+        assert_eq!(c.steps[0].text, "Xcode 27.1 can test iOS 27.2.");
+        assert_eq!(c.steps[3].text, "Using Yogi A. (Personal Team).");
+        assert_eq!(c.steps[4].button.as_ref().map(|b| b.action), Some("install_helper"));
+
+        // Two teams: a list, until one is picked.
+        let two = HostFacts { teams: parse_teams(TEAMS_TWO.as_bytes()), ..newer.clone() };
+        let c = checklist(&d, &two, None, at(0));
+        assert_eq!((c.steps[3].state, c.steps[3].teams.len(), c.steps[4].state), (State::Todo, 2, State::Waiting));
+        assert_eq!(checklist(&d, &two, Some("ZZZZZ99999"), at(0)).steps[3].text, "Using Motmaina Studio.");
+
+        // The helper built for this phone: 7 days, the day before, expired; built for another phone.
+        let profile = Profile { expires: at(7 * 86_400), devices: vec![d.udid.clone()], team: "ABCDE12345".into(), app: "FastpilotHost.app".into() };
+        let built = HostFacts { profiles: vec![profile.clone()], ..newer.clone() };
+        let c = checklist(&d, &built, None, at(0));
+        assert_eq!((c.steps[4].state, c.can_test, c.steps[5].state, c.ready), (State::Done, true, State::Todo, false));
+        assert!(c.steps[4].text.contains("Free Apple ID: it stops working after 7 days"));
+        let c = checklist(&d, &built, None, at(7 * 86_400 - 3600));
+        assert_eq!((c.steps[4].state, c.steps[4].text.as_str(), c.can_test), (State::Soon, "The helper stops working tomorrow.", true));
+        assert_eq!(c.steps[4].button.as_ref().map(|b| b.label.as_str()), Some("Reinstall helper"));
+        let c = checklist(&d, &built, None, at(8 * 86_400));
+        assert_eq!((c.steps[4].state, c.steps[4].why.as_deref(), c.can_test), (State::Problem, Some("The helper expired."), false));
+        let other = HostFacts { profiles: vec![Profile { devices: vec!["OTHER".into()], ..profile }], ..newer };
+        assert_eq!(checklist(&d, &other, None, at(0)).steps[4].state, State::Todo);
+    }
+
+    #[test]
+    fn the_offline_fixture_lists_the_phone() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/devicectl-offline.json")).expect("json");
+        let d = &parse_devices(&v)[0];
+        let c = checklist(d, &mac(), None, at(0));
+        assert_eq!((c.plugged_in, c.steps[1].state), (false, State::Todo));
+        assert!(marked("setup needed: the iPhone ; rm -rf / is not ready").is_empty(), "only an id");
+    }
+}
