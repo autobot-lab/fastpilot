@@ -198,7 +198,7 @@ function section() {
     const busy = !!(fixData.job && fixData.job.state === "running");
     for (const l of fixData.lines || []) body.push(...lineRows(l, busy));
     // E17: each paired iPhone with its "Set up this iPhone" card.
-    if (phoneData && window.IphoneSetup) body.push(...IphoneSetup.rows(phoneData.phones, phoneData.off));
+    if (phoneData && window.IphoneSetup) body.push(...IphoneSetup.rows(phoneData));
     body.push(autostartRow());
     if (fixData.job) body.push(jobPanel(fixData.job));
   }

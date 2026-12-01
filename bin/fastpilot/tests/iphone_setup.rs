@@ -30,6 +30,7 @@ case "$1" in
     case "$2 $3" in
       "list devices") cp "$FAKE/devices.json" "$out";;
       "device info")
+        if [ "$4" = "apps" ] && [ -e "$FAKE/apps-lost" ]; then echo '{"info":{"outcome":"failed"},"error":{"userInfo":{"NSLocalizedDescription":{"string":"Connection with the remote side was unexpectedly closed."}}}}' > "$out"; exit 1; fi
         if [ "$4" = "apps" ]; then cp "$FAKE/apps.json" "$out"; else echo '{"result":{"passcodeRequired":false}}' > "$out"; fi;;
       "device install")
         [ -e "$FAKE/install-fails" ] && { echo '{"info":{"outcome":"failed"},"error":{"userInfo":{"NSLocalizedDescription":{"string":"The device is locked."}}}}' > "$out"; exit 1; }
@@ -220,7 +221,7 @@ fn the_device_page_sets_up_the_iphone_with_buttons() {
     assert_eq!(step(1)["text"], "Xcode 16.1 can't test iOS 27.2. Update Xcode in the App Store. It is a big download. If the App Store says it needs a newer macOS, update macOS first.");
     assert_eq!((step(1)["button"]["label"].as_str(), step(1)["button"]["opens"].as_bool()), (Some("Open App Store"), Some(true)));
     assert_eq!(step(2)["text"], "Yogi's iPhone trusts this Mac.");
-    assert_eq!((step(4)["button"]["label"].as_str(), step(4)["text"].as_str()), (Some("Open Xcode Settings"), Some("Sign in with your Apple ID in Xcode. A free account is fine.")));
+    assert_eq!((step(4)["button"]["label"].as_str(), step(4)["text"].as_str()), (Some("Open Xcode"), Some("Sign in with your Apple ID in Xcode. A free account is fine.")));
     assert_eq!((step(5)["button"]["label"].as_str(), step(5)["text"].as_str()), (Some("Install helper on iPhone"), Some("Finish the steps above first.")));
     let text = p.to_string();
     for word in TERMINAL {
@@ -631,9 +632,11 @@ fn another_xcode_is_used_by_fastpilot_alone_and_phones_off_says_so() {
     let (st, r) = post("/api/settings", json!({ "key": "allow_physical_devices", "value": false }));
     assert_eq!(st, 200, "{r}");
     std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(json_of(&request(&ui, "GET", "/api/ios/setup", "").1)["off"], true);
+    let off = json_of(&request(&ui, "GET", "/api/ios/setup", "").1);
+    assert_eq!(off["off"], true);
+    assert_eq!((off["rows"][0]["name"].as_str(), off["rows"][0]["detail"].as_str(), off["rows"][0]["button"]["label"].as_str(), off["rows"][0]["button"]["action"].as_str()), (Some("Phones plugged in"), Some("Off. Turn it on to test on an iPhone or Android phone that is plugged in."), Some("Turn on…"), Some("allow_phones")), "{off}");
     let (_, js) = request(&ui, "GET", "/assets/iphone.js", "");
-    for words in ["Allow tests on a plugged-in phone?", "Real phone", "Not now", "Allow real phones", "Turn on…", "Off. Turn it on to test on an iPhone or Android phone that is plugged in."] {
+    for words in ["Allow tests on a plugged-in phone?", "Real phone", "Not now", "Allow real phones"] {
         assert!(js.contains(words), "{words}");
     }
     let (st, _) = post("/api/settings", json!({ "key": "allow_physical_devices", "value": true }));
@@ -641,6 +644,60 @@ fn another_xcode_is_used_by_fastpilot_alone_and_phones_off_says_so() {
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(json_of(&request(&ui, "GET", "/api/ios/setup", "").1)["off"], false);
     assert!(!calls(&fake).contains("NEVER"), "{}", calls(&fake));
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+fn rows_of(ui: &Ui) -> Vec<Value> {
+    let (st, body) = request(ui, "GET", "/api/ios/setup", "");
+    assert_eq!(st, 200, "{body}");
+    json_of(&body)["rows"].as_array().cloned().unwrap_or_else(|| panic!("rows: {body}"))
+}
+
+/// Design Critic #1 (v0.7.6 parity, E17i): with real phones on and no iPhone plugged in, the Device
+/// page still has an iPhone row that says what to do ("Not found"); a phone whose connection fails
+/// during a call says "The iPhone stopped answering." with the cable line (never for an idle one),
+/// and goes back once a call works. #5: a ready phone's row says only Ready.
+#[test]
+fn the_device_page_says_when_no_iphone_is_found_or_it_stopped_answering() {
+    if !no_checkout_build() {
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("fdd-device-e17-rows-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let (path, fake) = fakes(&home);
+    std::fs::write(fake.join("devices.json"), r#"{"info":{"jsonVersion":2},"result":{"devices":[]}}"#).expect("no phone");
+    let ui = start(&home, &path, &fake);
+    let rows = rows_of(&ui);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0]["name"].as_str(), rows[0]["detail"].as_str(), rows[0]["tag"].as_str(), rows[0]["button"].is_null()), (Some("Plugged-in iPhone"), Some("No iPhone found. Plug it in with a cable, unlock it and tap Trust."), Some("Not found"), true), "{rows:?}");
+
+    // The phone is plugged in and ready to pick an app; the connection breaks while reading apps.
+    std::fs::write(fake.join("devices.json"), DEVICES).expect("phone");
+    std::fs::write(fake.join("sdk"), "27.1\n").expect("sdk");
+    std::fs::write(fake.join("xcode"), "27.1").expect("xcode");
+    std::fs::write(fake.join("teams.plist"), TEAMS_ONE).expect("teams");
+    helper_built(&home);
+    std::thread::sleep(Duration::from_secs(3));
+    let rows = rows_of(&ui);
+    assert_eq!((rows[0]["name"].as_str(), rows[0]["tag"].as_str(), rows[0]["button"]["label"].as_str()), (Some("Yogi's iPhone"), Some("Not set up"), Some("Set up this iPhone")), "an idle connection is no problem: {rows:?}");
+    assert_eq!(rows[0]["detail"], "iOS 27.2.1 · plugged in · set up iPhone testing first");
+    std::fs::write(fake.join("apps-lost"), "").expect("lost");
+    let (st, _) = request(&ui, "GET", &format!("/api/ios/apps?udid={UDID}"), "");
+    assert_eq!(st, 409);
+    let rows = rows_of(&ui);
+    assert_eq!((rows[0]["bad"].as_str(), rows[0]["detail"].as_str(), rows[0]["tag"].as_str()), (Some("The iPhone stopped answering."), Some("Unplug and plug in the cable, then unlock the iPhone."), Some("Not answering")), "{rows:?}");
+
+    // It answers again: the row goes back; picking the app makes it ready, with only "Ready".
+    std::fs::remove_file(fake.join("apps-lost")).expect("rm");
+    let (st, _) = request(&ui, "GET", &format!("/api/ios/apps?udid={UDID}"), "");
+    assert_eq!(st, 200);
+    assert_eq!(rows_of(&ui)[0]["tag"], "Not set up");
+    let (st, r) = request(&ui, "POST", "/api/ios/setup", &json!({ "udid": UDID, "action": "pick_app", "bundle": "com.tokopedia.tkpd" }).to_string());
+    assert_eq!(st, 200, "{r}");
+    let rows = rows_of(&ui);
+    assert_eq!((rows[0]["detail"].as_str(), rows[0]["tag"].as_str(), rows[0]["button"].is_null()), (Some("iOS 27.2.1 · ready for tests · Tokopedia"), Some("Ready"), true), "{rows:?}");
     drop(ui);
     let _ = std::fs::remove_dir_all(&home);
 }

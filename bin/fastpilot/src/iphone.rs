@@ -49,15 +49,43 @@ fn phones_off() -> bool {
     }
 }
 
+/// Phones whose last call from fastpilot failed on the connection ("The iPhone stopped
+/// answering."); a later call that works, or the phone being unplugged, clears it.
+static STOPPED: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn answered(udid: &str, error: Option<&str>) {
+    let changed = {
+        let mut s = STOPPED.lock().unwrap_or_else(|p| p.into_inner());
+        match error {
+            Some(e) if setup::lost_connection(e) => s.insert(udid.to_owned()),
+            Some(_) => false,
+            None => s.remove(udid),
+        }
+    };
+    // The rows follow at once, not after the page's next cached read.
+    if changed {
+        forget();
+    }
+}
+
+/// The page's rows from the phones (also on a Mac without Xcode: "No iPhone found").
+fn with_rows(mut v: Value, phones: &[setup::Checklist], off: bool) -> Value {
+    let stopped: Vec<String> = STOPPED.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect();
+    v["rows"] = if cfg!(target_os = "macos") || off { serde_json::to_value(setup::rows(phones, off, &stopped)).unwrap_or_default() } else { json!([]) };
+    v
+}
+
 async fn read() -> Value {
     let off = phones_off();
     if !cfg!(target_os = "macos") {
-        return json!({ "phones": [], "off": off });
+        return with_rows(json!({ "phones": [], "off": off }), &[], off);
     }
     // No Xcode (or no devicectl): no phone is listed; the simulator line says what to install.
     let devices = fastpilot_ios::device::list_quiet().await.unwrap_or_default();
+    // An unplugged phone is "not plugged in", not "stopped answering".
+    STOPPED.lock().unwrap_or_else(|p| p.into_inner()).retain(|u| devices.iter().any(|d| &d.udid == u && d.reachable()));
     if devices.is_empty() {
-        return json!({ "phones": [], "off": off });
+        return with_rows(json!({ "phones": [], "off": off }), &[], off);
     }
     let host = fastpilot_ios::device::host().await;
     let chosen = setup::chosen_team();
@@ -76,14 +104,18 @@ async fn read() -> Value {
             c
         })
         .collect();
-    json!({ "phones": phones, "off": off })
+    with_rows(json!({ "phones": phones, "off": off }), &phones, off)
 }
 
 /// `GET /api/ios/setup[?udid=]`: `{phones: [checklist], off}` (`off`: real phones are turned off,
 /// `allow_physical_devices = false`).
 pub async fn api_state(axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
     let mut v = state().await;
-    v["off"] = Value::Bool(phones_off());
+    // Real phones turned on or off a moment ago (the red card): the rows follow at once.
+    if v["off"].as_bool() != Some(phones_off()) {
+        forget();
+        v = state().await;
+    }
     if let Some(udid) = q.get("udid")
         && let Some(list) = v["phones"].as_array_mut()
     {
@@ -151,11 +183,18 @@ async fn phone_apps(udid: &str, fresh: bool) -> Result<Vec<setup::PhoneApp>, Str
     {
         return Ok(list.clone());
     }
-    let v = fastpilot_ios::device::devicectl_json_within(&["device", "info", "apps", "--device", udid], 30).await.map_err(|_| "Could not read the apps on the iPhone. Unlock it and keep it plugged in.".to_owned())?;
-    if devicectl_error(&v).is_some() {
-        return Err("Could not read the apps on the iPhone. Unlock it and keep it plugged in.".into());
+    const WHY: &str = "Could not read the apps on the iPhone. Unlock it and keep it plugged in.";
+    let read = fastpilot_ios::device::devicectl_json_within(&["device", "info", "apps", "--device", udid], 30).await;
+    let error = match &read {
+        Ok(v) => devicectl_error(v),
+        Err(e) => Some(e.clone()),
+    };
+    answered(udid, error.as_deref());
+    if error.is_some() {
+        forget();
+        return Err(WHY.into());
     }
-    let list = setup::parse_apps(&v);
+    let list = read.map(|v| setup::parse_apps(&v)).unwrap_or_default();
     APPS.lock().unwrap_or_else(|p| p.into_inner()).insert(udid.to_owned(), (Instant::now(), list.clone()));
     Ok(list)
 }
@@ -331,10 +370,12 @@ async fn install(udid: &str, team: &str, prefix: &str) -> Result<(), (String, St
     set_stage(udid, setup::Stage::Installing);
     for app in &apps {
         let path = app.to_string_lossy().into_owned();
-        let v = fastpilot_ios::device::devicectl_json_within(&["device", "install", "app", "--device", udid, &path], INSTALL_LIMIT_SECS).await.map_err(|e| (setup::reason(&e), e.clone()))?;
+        let v = fastpilot_ios::device::devicectl_json_within(&["device", "install", "app", "--device", udid, &path], INSTALL_LIMIT_SECS).await.inspect_err(|e| answered(udid, Some(e))).map_err(|e| (setup::reason(&e), e.clone()))?;
         if let Some(why) = devicectl_error(&v) {
+            answered(udid, Some(&why));
             return Err((setup::reason(&why), v.to_string()));
         }
+        answered(udid, None);
     }
 
     // Start the helper once: a free Apple ID's apps start only after the person trusts the
