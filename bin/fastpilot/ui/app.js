@@ -1169,16 +1169,20 @@ async function openChat(send) {
   if (send) await chatSend(send);
 }
 
-async function chatSend(text) {
+// `typed`: the text is what the message box held, so the box is emptied once it is sent. Any other
+// send (Try again, a card, a button) never touches the box: what is typed there, or queued messages
+// put back in it, stay (FastTest 9614).
+async function chatSend(text, typed = false) {
   const t = (text || "").trim();
   if (!t) return;
   try {
     const body = { agent: chatAgent, message: t };
     if (chatId) body.chat = chatId; else body.new = true;
+    if (typed) body.typed = true;
     const r = await api("/api/chat", body);
     const box = document.getElementById("chat-input");
-    if (box) { box.value = ""; growBox(box); }
-    chatDraft.text = "";
+    if (typed && box) { box.value = ""; growBox(box); }
+    if (typed) chatDraft.text = "";
     queueGone = null;
     clearToast();
     chatFresh = false;
@@ -2118,7 +2122,7 @@ function chatSubmit(text) {
     if (hint) hint.hidden = false;
     return;
   }
-  chatSend(text);
+  chatSend(text, true);
 }
 
 // FC-STOP: "Stopped 2 chats in …" after Stop all, shown under the open chat until another opens.
