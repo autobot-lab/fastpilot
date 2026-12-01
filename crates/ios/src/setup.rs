@@ -439,7 +439,7 @@ pub fn checklist(d: &DeviceFacts, h: &HostFacts, chosen: Option<&str>, now: Syst
     let xcode_step = if !h.devicectl || !h.xcodebuild {
         Step { button: button("Open App Store", "open_app_store", true), ..step(1, XCODE, State::Todo, "Install Xcode from the App Store. It is a big download. If the App Store says it needs a newer macOS, update macOS first.") }
     } else if h.sdk.is_none() {
-        step(1, XCODE, State::Todo, format!("{xcode_name} has no iPhone platform yet. Open Xcode once and let it finish installing."))
+        step(1, XCODE, State::Todo, format!("{xcode_name} has no iPhone support installed yet. Open Xcode once and let it finish installing."))
     } else if let Some(x) = (!sdk_ok).then(|| crate::xcode::newer_for(&h.xcodes, &d.os_version, h.xcode.as_deref())).flatten() {
         // F3: a newer Xcode is here; fastpilot uses it for its own commands (DEVELOPER_DIR).
         let label = format!("Use Xcode {}", x.version);
@@ -478,7 +478,7 @@ pub fn checklist(d: &DeviceFacts, h: &HostFacts, chosen: Option<&str>, now: Syst
     let signer = team(&h.teams, chosen);
     steps.push(match signer {
         Some(t) => step(4, APPLE_ID, State::Done, format!("Using {}.", t.name)),
-        None if h.teams.is_empty() => Step { button: button("Open Xcode Settings", "open_xcode", true), ..step(4, APPLE_ID, State::Todo, "Sign in with your Apple ID in Xcode. A free account is fine.") },
+        None if h.teams.is_empty() => Step { button: button("Open Xcode", "open_xcode", true), ..step(4, APPLE_ID, State::Todo, "Sign in with your Apple ID in Xcode. A free account is fine.") },
         None => Step { button: button("Use this team", "pick_team", false), teams: h.teams.clone(), ..step(4, APPLE_ID, State::Todo, "Which team should fastpilot use? It is remembered.") },
     });
 
@@ -509,6 +509,69 @@ pub fn checklist(d: &DeviceFacts, h: &HostFacts, chosen: Option<&str>, now: Syst
 
     let done = steps.iter().filter(|s| matches!(s.state, State::Done | State::Soon)).count();
     Checklist { udid: d.udid.clone(), name: d.name.clone(), os: d.os_version.clone(), plugged_in: d.reachable(), ready: done == steps.len(), done, can_test, steps }
+}
+
+/// One row of the Device page for real iPhones (design E17a, E17g, E17h, E17i). The words are
+/// fastpilot's; the page only draws them. `button.action`: `open_card` (show the steps under the
+/// row), `install_helper` (Reinstall), `allow_phones` (the red card).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Row {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udid: Option<String>,
+    pub name: String,
+    /// Red and bold before `detail` (a real failure).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bad: Option<String>,
+    pub detail: String,
+    /// Right side: "Ready", "Not set up", "Not found", "Not answering", "Off".
+    pub tag: &'static str,
+    /// `ok`, `warn`, `fail` or `off`.
+    pub dot: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub button: Option<Button>,
+}
+
+pub const NO_IPHONE: &str = "No iPhone found. Plug it in with a cable, unlock it and tap Trust.";
+pub const NOT_ANSWERING: &str = "The iPhone stopped answering.";
+pub const REPLUG: &str = "Unplug and plug in the cable, then unlock the iPhone.";
+
+/// The Device page's iPhone rows: one per paired phone; with none, one row that says how to plug
+/// one in; with real phones off, one row and the red card's button. `stopped`: phones whose last
+/// call from fastpilot failed on the connection (never an idle one).
+pub fn rows(phones: &[Checklist], off: bool, stopped: &[String]) -> Vec<Row> {
+    let row = |name: &str, detail: &str, tag, dot| Row { udid: None, name: name.into(), bad: None, detail: detail.into(), tag, dot, button: None };
+    if off {
+        return vec![Row { button: Some(Button { label: "Turn on…".into(), action: "allow_phones", opens: false }), ..row("Phones plugged in", "Off. Turn it on to test on an iPhone or Android phone that is plugged in.", "Off", "off") }];
+    }
+    if phones.is_empty() {
+        return vec![row("Plugged-in iPhone", NO_IPHONE, "Not found", "off")];
+    }
+    phones
+        .iter()
+        .map(|c| {
+            let os = &c.os;
+            let base = Row { udid: Some(c.udid.clone()), ..row(&c.name, "", "Not set up", "warn") };
+            if stopped.contains(&c.udid) && c.plugged_in {
+                return Row { bad: Some(NOT_ANSWERING.into()), detail: REPLUG.into(), tag: "Not answering", dot: "fail", ..base };
+            }
+            if c.ready {
+                let soon = c.steps.iter().any(|s| s.n == 5 && s.state == State::Soon);
+                if soon {
+                    return Row { detail: format!("iOS {os} · ready for tests · helper stops working tomorrow"), tag: "Ready", dot: "ok", button: button("Reinstall helper", "install_helper", false), ..base };
+                }
+                let app = c.steps.iter().find(|s| s.n == 6).map(|s| s.text.split(" · ").next().unwrap_or("").to_owned()).unwrap_or_default();
+                return Row { detail: format!("iOS {os} · ready for tests · {app}"), tag: "Ready", dot: "ok", ..base };
+            }
+            let place = if c.plugged_in { "plugged in" } else { "not plugged in" };
+            Row { detail: format!("iOS {os} · {place} · set up iPhone testing first"), button: button("Set up this iPhone", "open_card", false), ..base }
+        })
+        .collect()
+}
+
+/// An error that says the connection to the phone failed (not a build or signing problem).
+pub fn lost_connection(error: &str) -> bool {
+    let e = error.to_lowercase();
+    ["took longer than", "connection", "disconnected", "not connected", "timed out", "lost contact"].iter().any(|w| e.contains(w))
 }
 
 /// What a session start says when the phone is not ready, for the person through Chat: the lines
@@ -718,6 +781,29 @@ mod tests {
         assert_eq!(c.steps[0].button.as_ref().map(|b| (b.label.as_str(), b.action, b.opens)), Some(("Use Xcode 27.1", "use_xcode", false)));
         let only_old = HostFacts { xcodes: vec![x16], ..mac() };
         assert_eq!(checklist(&phone(), &only_old, None, at(0)).steps[0].button.as_ref().map(|b| b.action), Some("open_app_store"));
+    }
+
+    /// Design Critic #1/#5 (v0.7.6 parity): the rows of E17a/g/h/i.
+    #[test]
+    fn device_rows_say_found_ready_soon_and_stopped() {
+        assert_eq!(rows(&[], false, &[]), vec![Row { udid: None, name: "Plugged-in iPhone".into(), bad: None, detail: NO_IPHONE.into(), tag: "Not found", dot: "off", button: None }]);
+        let off = rows(&[], true, &[]);
+        assert_eq!((off[0].name.as_str(), off[0].tag, off[0].button.as_ref().map(|b| b.action)), ("Phones plugged in", "Off", Some("allow_phones")));
+        let c = checklist(&phone(), &mac(), None, at(0));
+        let r = &rows(std::slice::from_ref(&c), false, &[])[0];
+        assert_eq!((r.detail.as_str(), r.tag, r.button.as_ref().map(|b| b.label.as_str())), ("iOS 27.2.1 · plugged in · set up iPhone testing first", "Not set up", Some("Set up this iPhone")));
+        let r = &rows(std::slice::from_ref(&c), false, std::slice::from_ref(&c.udid))[0];
+        assert_eq!((r.bad.as_deref(), r.detail.as_str(), r.tag, r.button.is_none()), (Some(NOT_ANSWERING), REPLUG, "Not answering", true));
+        let newer = HostFacts { xcode: Some("27.1".into()), sdk: Some("27.1".into()), teams: parse_teams(TEAMS_ONE.as_bytes()), profiles: vec![Profile { expires: at(7 * 86_400), devices: vec![], team: "T".into(), app: "FastpilotHost.app".into() }], ..mac() };
+        let mut ready = checklist(&phone(), &newer, None, at(0));
+        with_app(&mut ready, "Motmaina", "com.motmaina.customer");
+        let r = &rows(std::slice::from_ref(&ready), false, &[])[0];
+        assert_eq!((r.detail.as_str(), r.tag, r.button.is_none()), ("iOS 27.2.1 · ready for tests · Motmaina", "Ready", true), "only Ready on the right");
+        let mut soon = checklist(&phone(), &newer, None, at(7 * 86_400 - 3600));
+        with_app(&mut soon, "Motmaina", "com.motmaina.customer");
+        let r = &rows(std::slice::from_ref(&soon), false, &[])[0];
+        assert_eq!((r.detail.as_str(), r.tag, r.button.as_ref().map(|b| (b.label.as_str(), b.action))), ("iOS 27.2.1 · ready for tests · helper stops working tomorrow", "Ready", Some(("Reinstall helper", "install_helper"))));
+        assert!(lost_connection("Connection with the remote side was unexpectedly closed.") && lost_connection("devicectl device info apps took longer than 30 s") && !lost_connection("No Accounts: Add a new account"));
     }
 
     #[test]
