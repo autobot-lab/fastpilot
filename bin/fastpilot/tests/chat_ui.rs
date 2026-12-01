@@ -2606,18 +2606,62 @@ fn chat_queues_messages_sent_while_it_answers_and_sends_them_as_the_next_turn() 
 
     // `fastpilot ui` stops with a queue: after the restart the text is back for the box, not sent.
     assert_eq!(post(&ui, json!({ "chat": chat, "message": "one more check" })).0, 200);
-    assert_eq!(post(&ui, json!({ "chat": chat, "message": "left behind" })).0, 200);
+    // E16: a long one (over the old 4,000) comes back whole too.
+    let left = "left behind".to_owned() + &" step".repeat(1_200);
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": left })).0, 200);
     drop(ui);
     let before = claude_calls(&home).len();
     let ui = start_ui_with(&home, &env);
     let v: Value = serde_json::from_str(&request(ui.port, "GET", &format!("/api/chat?chat={chat}"), &ui.cookie, "", false).1).expect("json");
-    assert_eq!((v["busy"].as_bool(), v["restored"]["text"].as_str(), v["restored"]["why"].as_str()), (Some(false), Some("left behind"), Some("restart")), "{v}");
+    assert_eq!((v["busy"].as_bool(), v["restored"]["text"].as_str(), v["restored"]["why"].as_str()), (Some(false), Some(left.as_str()), Some("restart")), "{v}");
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(claude_calls(&home).len(), before, "never sent by itself");
     // Sending clears it (the person sends it from the box).
-    assert_eq!(post(&ui, json!({ "chat": chat, "message": "left behind" })).0, 200);
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": left })).0, 200);
     let v = wait_idle(&ui);
     assert!(v["restored"].is_null(), "{v}");
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// E16 (v0.7.6, user-reported): a pasted test plan longer than 4,000 characters was cut. A
+/// 10,000-character plan is accepted whole: the bot's prompt, History and the chat state get every
+/// character (the title still shortens to 80). Over 50,000 the server refuses with the page's
+/// sentence, and nothing is sent.
+#[test]
+fn a_long_test_plan_reaches_the_bot_whole() {
+    let home = std::env::temp_dir().join(format!("fp-chat-e16-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".fastpilot")).expect("home");
+    let ui = start_ui_with(&home, &[("FAKE_CHAT_DELAY_MS", "0"), ("FAKE_CHAT_NO_RUN", "1")]);
+    let post = |body: Value| request(ui.port, "POST", "/api/chat", &ui.cookie, &body.to_string(), true);
+
+    let mut plan = String::from("TF-418 - Auto-refund consultation cancellations on CS approval (Midtrans)\n\nTest plan\n");
+    let mut i = 0;
+    while plan.chars().count() < 9_900 {
+        i += 1;
+        plan.push_str(&format!("Case {i}: open a paid consultation, ask CS to cancel it, approve the cancellation and check the refund state.\n"));
+    }
+    plan.push_str("LAST CASE: the refund shows in the patient's wallet within 5 minutes.");
+    assert!(plan.chars().count() > 9_900 && plan.chars().count() <= 10_100, "{}", plan.chars().count());
+    // Before E16: 409 "A message has 1 to 4,000 characters."
+    let (st, body) = post(json!({ "message": plan }));
+    assert_eq!(st, 200, "a long plan is accepted: {body}");
+    let v = wait_idle(&ui);
+    assert_eq!(v["messages"][0]["text"].as_str(), Some(plan.as_str()), "the chat keeps all of it");
+    assert!(v["title"].as_str().is_some_and(|t| t.chars().count() <= 81 && t.starts_with("TF-418")), "{}", v["title"]);
+    let calls: Vec<Value> = std::fs::read_dir(home.join("claude-log")).expect("log").flatten().map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).expect("read")).expect("json")).collect();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0]["prompt"].as_str().is_some_and(|p| p.ends_with(&plan)), "the bot gets every character, the last case too");
+    let chat = v["chat"].as_str().expect("chat");
+    let kept = std::fs::read_to_string(home.join(format!("project-fastpilot/history/chats/{chat}.json"))).expect("History");
+    let kept: Value = serde_json::from_str(&kept).expect("json");
+    assert_eq!(kept["messages"][0]["text"].as_str(), Some(plan.as_str()), "History keeps all of it");
+
+    // Over the limit: the page's sentence, nothing sent.
+    let (st, body) = post(json!({ "chat": chat, "message": "x".repeat(50_001) }));
+    assert!(st == 409 && body.contains("This message is 50,001 characters. The limit is 50,000. Shorten it or send it in two parts."), "{st} {body}");
+    assert_eq!(std::fs::read_dir(home.join("claude-log")).expect("log").count(), 1, "nothing was sent");
     drop(ui);
     let _ = std::fs::remove_dir_all(&home);
 }

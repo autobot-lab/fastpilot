@@ -272,7 +272,7 @@ fn open(agent: &str, id: &str) -> Option<String> {
     let next = past.iter().filter_map(|m| m["id"].as_u64()).max().unwrap_or(0);
     // E15: follow-ups not sent before this dashboard stopped come back in the box, never sent by
     // themselves (at most what a chat can queue, each within the message limit).
-    let unsent: Vec<String> = doc["unsent"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim).filter(|t| !t.is_empty() && t.chars().count() <= 4000).take(MAX_QUEUED).map(str::to_owned).collect();
+    let unsent: Vec<String> = doc["unsent"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim).filter(|t| !t.is_empty() && t.chars().count() <= MAX_MESSAGE).take(MAX_QUEUED).map(str::to_owned).collect();
     let restored = (!unsent.is_empty()).then(|| json!({ "id": format!("r{}", change::now_ms()), "text": unsent.join("\n\n"), "why": "restart" }));
     let mut map = CHATS.lock().unwrap_or_else(|p| p.into_inner());
     map.entry(id.to_owned()).or_insert_with(|| Chat { agent: agent.to_owned(), past, next, session: doc["session"].as_str().and_then(session_id), restored, ..Default::default() });
@@ -646,13 +646,44 @@ pub fn remove(agent: &str, chat: &str) -> Res<(String, Option<String>)> {
     Ok((if was_busy { "Stopped and removed".into() } else { "Chat removed".into() }, undo))
 }
 
+/// E16: the longest Chat message, in characters (Unicode code points, line breaks counted once). The
+/// page has the same number (`MAX_MESSAGE` in app.js) and says the same sentence before sending, so
+/// nothing is ever cut: a pasted test plan or ticket reaches the bot whole.
+pub const MAX_MESSAGE: usize = 50_000;
+
+/// Why a (trimmed) message cannot be sent for its length, in the words the page shows.
+fn length_problem(text: &str) -> Option<String> {
+    let n = text.chars().count();
+    if n == 0 {
+        Some("Write a message first.".into())
+    } else if n > MAX_MESSAGE {
+        Some(format!("This message is {} characters. The limit is {}. Shorten it or send it in two parts.", thousands(n), thousands(MAX_MESSAGE)))
+    } else {
+        None
+    }
+}
+
+/// 52310 → "52,310".
+fn thousands(n: usize) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The user's message to an agent: answered in the background; the page polls [`state`]. `chat`:
 /// the chat it goes to (`None`: the agent's latest chat, or a new one). Returns the chat's id.
 pub fn send(agent: &str, chat: Option<&str>, text: &str) -> Res<String> {
     let agent = crate::agents::get_or_default(agent).id;
+    let text = text.replace("\r\n", "\n");
     let text = text.trim();
-    if text.is_empty() || text.chars().count() > 4000 {
-        return Err("A message has 1 to 4,000 characters.".into());
+    if let Some(why) = length_problem(text) {
+        return Err(why);
     }
     // S3: a pasted key or password stays out of the conversation (and of History).
     if looks_like_a_secret(text) {
@@ -4489,6 +4520,20 @@ pub fn run_saved(id: &str) -> Res<String> {
 
 #[cfg(test)]
 mod tests {
+    /// E16: one limit for page and server, counted the same way, with the same sentence.
+    #[test]
+    fn a_long_message_is_refused_only_over_50000_characters_with_the_pages_words() {
+        use super::{MAX_MESSAGE, length_problem};
+        assert_eq!(MAX_MESSAGE, 50_000);
+        assert!(include_str!("../ui/app.js").contains(&format!("const MAX_MESSAGE = {MAX_MESSAGE};")), "the page uses the same limit");
+        assert_eq!(length_problem(&"a".repeat(10_000)), None);
+        assert_eq!(length_problem(&"a".repeat(50_000)), None, "exactly the limit is allowed");
+        assert_eq!(length_problem(&"a".repeat(52_310)).as_deref(), Some("This message is 52,310 characters. The limit is 50,000. Shorten it or send it in two parts."));
+        // Characters, not bytes: an emoji or a non-Latin letter counts once.
+        assert_eq!(length_problem(&"é😀".repeat(25_000)), None);
+        assert_eq!(length_problem("").as_deref(), Some("Write a message first."));
+    }
+
     use super::*;
 
     /// Security (#290 M1): only a UUID is resumed; a planted value never becomes an option.

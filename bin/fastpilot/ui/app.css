@@ -957,3 +957,13 @@ body:not(.on-chat) .body{max-width:956px;width:100%;margin:0 auto;padding-top:8p
 .hint{display:flex;align-items:center;justify-content:center;gap:8px;margin:8px auto 0;padding:5px 12px;border-radius:10px;background:#fff6e0;border:1px solid #e8c978;color:#5a4300;font-size:13px;width:max-content;max-width:100%}
 .hint.info{background:#e4ebfb;border-color:#b9c9f3;color:#1d3f99;margin:0 auto 8px}
 @media (max-width:600px){.box .btnrow .send{width:36px;height:36px;margin:4px}}
+/* E16: long messages: counter, over-the-limit line, folded bubble */
+.dock .count{text-align:right;font-size:12.5px;color:#566070;margin:6px 8px 0}
+.dock .over{display:flex;align-items:center;justify-content:center;gap:6px;font-size:13px;font-weight:500;color:#b42f2f;margin:6px 8px 0;text-align:center}
+.box.over{border:1.5px solid #b42f2f}
+.me-t,.qt{display:block}
+.me-b.folded .me-t,.qb.folded .qt{max-height:var(--fold);overflow:hidden;-webkit-mask-image:linear-gradient(#000 calc(100% - 3em),transparent);mask-image:linear-gradient(#000 calc(100% - 3em),transparent)}
+.me-b .more{display:block;margin-top:6px;font-size:13px;font-weight:600;color:#fff;text-decoration:underline;text-underline-offset:2px;background:none;border:0;padding:2px 0;cursor:pointer}
+.me-b .more:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.qb .more{display:block;margin-top:6px;font-size:13px;font-weight:600;color:var(--ink);text-decoration:underline;text-underline-offset:2px;background:none;border:0;padding:2px 0;cursor:pointer}
+.qb .more:focus-visible{outline:2px solid var(--blue);outline-offset:2px}

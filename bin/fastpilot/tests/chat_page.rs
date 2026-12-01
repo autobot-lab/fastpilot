@@ -650,3 +650,88 @@ async fn chat_queues_the_next_message_while_it_works() {
     let _ = call(&client, "session", json!({ "action": "stop", "id": "viewer" })).await;
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// E16 (v0.7.6, user-reported): pasting a long plan into the Chat box kept only 4,000 characters,
+/// without a word. Now all 10,000 stay and are sent; the bubble shows 20 lines with "Show all (n
+/// lines)" / "Show less". From 45,000 a counter shows; over 50,000 Send is off and a red line says
+/// by how much; the text stays whole, and one character less brings Send back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_paste_is_kept_whole_and_folded_in_its_bubble() {
+    if !chrome_available() {
+        return eprintln!("skipping: no Chrome");
+    }
+    let home = std::env::temp_dir().join(format!("fp-chat-e16-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let (_ui, client) = open_ui(&home, &home.join("shop"), &[]).await;
+    let txt = |s: String| s.trim_matches('"').to_owned();
+    eval(&client, "location.hash = '#/agents/default/chat', 'ok'").await;
+    see(&client, "What should I test?").await;
+    // A paste, as the browser does it (the box's own limit applies to this, not to a script's value).
+    let paste = |n: usize| format!("(() => {{ const b = document.getElementById('chat-input'); b.focus(); b.select(); const lines = []; let s = ''; for (let i = 1; s.length < {n}; i++) s += 'Case ' + i + ': cancel a paid consultation and check the refund.\\n'; s = s.slice(0, {n} - 9) + 'LAST CASE'; document.execCommand('insertText', false, s); return String(b.value.length); }})()");
+    assert_eq!(txt(eval(&client, &paste(10_000)).await), "10000", "all 10,000 characters stay in the box");
+    assert_eq!(txt(eval(&client, "[document.getElementById('chat-count').hidden, document.getElementById('chat-over').hidden, document.getElementById('chat-send').disabled].join('|')").await), "true|true|false", "no counter under 45,000; Send works");
+    eval(&client, "document.getElementById('chat-send').click(), 'ok'").await;
+    see(&client, "Show all (").await;
+    let bubble = txt(eval(&client, "(() => { const b = document.querySelector('.msg.me .me-b'); const t = b.querySelector('.me-t'); const m = b.querySelector('.more'); return [t.textContent.length, t.textContent.endsWith('LAST CASE'), b.classList.contains('folded'), t.clientHeight < t.scrollHeight, m.getAttribute('aria-expanded'), /^Show all \\(\\d+ lines\\)$/.test(m.textContent)].join('|'); })()").await);
+    assert_eq!(bubble, "10000|true|true|true|false|true", "the whole text is in the page, shown folded");
+    eval(&client, "(() => { const m = document.querySelector('.me-b .more'); m.focus(); m.click(); return 'ok'; })()").await;
+    let open = txt(eval(&client, "(() => { const b = document.querySelector('.msg.me .me-b'); const t = b.querySelector('.me-t'); return [b.classList.contains('folded'), t.clientHeight >= t.scrollHeight, b.querySelector('.more').textContent, document.activeElement === b.querySelector('.more')].join('|'); })()").await);
+    assert_eq!(open, "false|true|Show less|true");
+    eval(&client, "document.querySelector('.me-b .more').click(), 'ok'").await;
+    assert!(txt(eval(&client, "document.querySelector('.me-b .more').textContent").await).starts_with("Show all ("));
+
+    // Near and over the limit.
+    assert_eq!(txt(eval(&client, &paste(45_210)).await), "45210");
+    assert_eq!(txt(eval(&client, "[document.getElementById('chat-count').hidden, document.getElementById('chat-count').textContent].join('|')").await), "false|45,210 / 50,000 characters");
+    assert_eq!(txt(eval(&client, &paste(50_001)).await), "50001", "nothing is cut");
+    let over = txt(eval(&client, "[document.getElementById('chat-over').hidden, document.getElementById('chat-over').textContent, document.getElementById('chat-send').disabled, document.querySelector('.box').classList.contains('over'), document.getElementById('chat-count').hidden].join('|')").await);
+    assert_eq!(over, "false|This message is 50,001 characters. The limit is 50,000. Shorten it or send it in two parts.|true|true|true");
+    // Enter sends nothing while over.
+    eval(&client, "document.getElementById('chat-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })), 'ok'").await;
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(txt(eval(&client, "String(document.querySelectorAll('.msg.me').length) + '|' + document.getElementById('chat-input').value.length").await), "1|50001");
+    // One character less: exactly the limit, the counter and Send are back.
+    eval(&client, "(() => { const b = document.getElementById('chat-input'); b.setSelectionRange(b.value.length - 1, b.value.length); document.execCommand('delete'); return 'ok'; })()").await;
+    let back = txt(eval(&client, "[document.getElementById('chat-over').hidden, document.getElementById('chat-count').textContent, document.getElementById('chat-send').disabled].join('|')").await);
+    assert_eq!(back, "true|50,000 / 50,000 characters|false");
+    let _ = call(&client, "session", json!({ "action": "stop", "id": "viewer" })).await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// E16 with E15 (v0.7.6): a long follow-up sent while an answer works is queued whole and its dashed
+/// bubble folds like a sent one; while the box is over the limit Send is off but Stop still stops
+/// (and sends the queue next), and the over-long text stays in the box.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_queued_message_folds_and_stop_works_over_the_limit() {
+    if !chrome_available() {
+        return eprintln!("skipping: no Chrome");
+    }
+    let home = std::env::temp_dir().join(format!("fp-chat-e16q-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let (_ui, client) = open_ui(&home, &home.join("shop"), &[("FAKE_CHAT_DELAY_MS", "15000")]).await;
+    let txt = |s: String| s.trim_matches('"').to_owned();
+    eval(&client, "location.hash = '#/agents/default/chat', 'ok'").await;
+    see(&client, "What should I test?").await;
+    say(&client, "first question").await;
+    until(&client, "String(!document.getElementById('chat-stop').hidden)", "true", 10).await;
+    let paste = |n: usize| format!("(() => {{ const b = document.getElementById('chat-input'); b.focus(); b.select(); let s = ''; for (let i = 1; s.length < {n}; i++) s += 'Case ' + i + ': cancel a paid consultation and check the refund.\\n'; s = s.slice(0, {n} - 9) + 'LAST CASE'; document.execCommand('insertText', false, s); return String(b.value.length); }})()");
+    assert_eq!(txt(eval(&client, &paste(10_000)).await), "10000");
+    eval(&client, "document.getElementById('chat-send').click(), 'ok'").await;
+    see(&client, "Queued · sends when this answer ends").await;
+    until(&client, "String(!!document.querySelector('.qb .more'))", "true", 5).await;
+    let q = txt(eval(&client, "(() => { const b = document.querySelector('.qm .qb'); const t = b.querySelector('.qt'); const m = b.querySelector('.more'); return [t.textContent.length, t.textContent.endsWith('LAST CASE'), b.classList.contains('folded'), t.clientHeight < t.scrollHeight, m.getAttribute('aria-expanded'), /^Show all \\(\\d+ lines\\)$/.test(m.textContent)].join('|'); })()").await);
+    assert_eq!(q, "10000|true|true|true|false|true", "the queued bubble keeps all of it, folded");
+    eval(&client, "document.querySelector('.qb .more').click(), 'ok'").await;
+    assert_eq!(txt(eval(&client, "[document.querySelector('.qb').classList.contains('folded'), document.querySelector('.qb .more').textContent].join('|')").await), "false|Show less");
+
+    // Over the limit while it works: Send off, Stop on.
+    assert_eq!(txt(eval(&client, &paste(50_001)).await), "50001");
+    let state = txt(eval(&client, "[document.getElementById('chat-over').hidden, document.getElementById('chat-send').disabled, document.getElementById('chat-stop').hidden, document.getElementById('chat-stop').disabled].join('|')").await);
+    assert_eq!(state, "false|true|false|false", "red line, Send off, Stop shown and enabled");
+    eval(&client, "document.getElementById('chat-stop').click(), 'ok'").await;
+    see(&client, "Stopped. Sending your queued message now.").await;
+    until(&client, "String(document.querySelectorAll('.qm').length)", "0", 5).await;
+    assert_eq!(txt(eval(&client, "String(document.getElementById('chat-input').value.length)").await), "50001", "the box text is not sent or cut");
+    let _ = call(&client, "session", json!({ "action": "stop", "id": "viewer" })).await;
+    let _ = std::fs::remove_dir_all(&home);
+}

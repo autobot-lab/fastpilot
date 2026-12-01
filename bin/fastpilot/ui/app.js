@@ -1961,7 +1961,7 @@ function signInButton() {
 }
 
 function chatMsg(m, last) {
-  if (m.role === "user") return h("li", { class: "msg me" }, h("div", { class: "me-b" }, m.text));
+  if (m.role === "user") return h("li", { class: "msg me" }, h("div", { class: "me-b", "data-mid": m.id }, h("span", { class: "me-t" }, m.text)));
   const working = !m.done;
   const waiting = working && last && chatData && chatData.waiting ? `Waiting for a free slot${chatData.waiting.ahead ? ` · ${chatData.waiting.ahead} ahead` : ""}`
     : working && last && chatData && chatData.device_wait ? `Waiting: another chat is using this device${chatData.device_ahead ? ` · ${chatData.device_ahead} ahead of you` : ""}` : null;
@@ -1992,7 +1992,7 @@ function queuedMsg(q) {
       h("button", { type: "button", class: "btn sm rundo", onclick: () => chatUnqueue(q.id, true) }, "Undo")));
   }
   return h("li", { class: "msg me" }, h("div", { class: "qm", "data-qid": q.id },
-    h("div", { class: "qb" }, q.text),
+    h("div", { class: "qb" }, h("span", { class: "qt" }, q.text)),
     h("div", { class: "ql" }, h("span", {}, "Queued · sends when this answer ends"),
       h("button", { type: "button", class: "rm", "aria-label": `Remove queued message: ${q.text.slice(0, 40)}`, onclick: () => chatUnqueue(q.id, false) }, "Remove"))));
 }
@@ -2014,6 +2014,64 @@ function growBox(box) {
   box.style.height = Math.min(box.scrollHeight, 200) + "px";
 }
 
+// E16: the longest message, in characters (Unicode code points, line breaks once); the server has
+// the same number (chat.rs MAX_MESSAGE) and refuses with the same sentence. Nothing is ever cut.
+const MAX_MESSAGE = 50000;
+const COUNT_FROM = 45000;
+const fmtN = (n) => n.toLocaleString("en-US");
+const msgLength = (text) => [...String(text || "").replace(/\r\n?/g, "\n").trim()].length;
+const tooLong = (n) => `This message is ${fmtN(n)} characters. The limit is ${fmtN(MAX_MESSAGE)}. Shorten it or send it in two parts.`;
+let limitSaid = "under"; // what the screen reader heard last: under, near, over
+
+// E16: the counter from 45,000 characters, the red line over the limit (Send off, text untouched).
+// A screen reader hears it only when that changes, not on every key.
+function limitState(box) {
+  const n = msgLength(box && box.value), over = n > MAX_MESSAGE, near = !over && n >= COUNT_FROM;
+  const count = document.getElementById("chat-count"), red = document.getElementById("chat-over"), say = document.getElementById("chat-limit-say");
+  if (count) { count.hidden = !near; count.textContent = near ? `${fmtN(n)} / ${fmtN(MAX_MESSAGE)} characters` : ""; }
+  if (red) { red.hidden = !over; red.lastChild.textContent = over ? tooLong(n) : ""; }
+  box?.closest(".box")?.classList.toggle("over", over);
+  if (box) box.setAttribute("aria-describedby", over ? "chat-over" : near ? "chat-count" : "");
+  const state = over ? "over" : near ? "near" : "under";
+  if (say && state !== limitSaid) say.textContent = state === "over" ? tooLong(n) : state === "near" ? `${fmtN(n)} of ${fmtN(MAX_MESSAGE)} characters.` : "Within the limit.";
+  limitSaid = state;
+  return over;
+}
+
+// E16: a long message of the person, sent or queued, shows its first 20 lines, with "Show all (n
+// lines)" / "Show less". Only CSS hides the rest: copy, find and screen readers get all of it, and so
+// does the bot.
+const BUBBLE_LINES = 20;
+const shownAll = new Set();
+function foldLong(log) {
+  for (const b of log.querySelectorAll(".me-b[data-mid], .qm[data-qid] > .qb")) {
+    const t = b.querySelector(".me-t, .qt");
+    if (!t || b.querySelector(".more")) continue;
+    const cs = getComputedStyle(t);
+    const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.5;
+    const lines = Math.round(t.scrollHeight / lh);
+    if (lines <= BUBBLE_LINES) continue;
+    const key = `${draftKey()}#${b.dataset.mid || "q" + b.parentNode.dataset.qid}`;
+    b.style.setProperty("--fold", `${BUBBLE_LINES * lh}px`);
+    const more = h("button", { type: "button", class: "more" });
+    const set = (open) => {
+      b.classList.toggle("folded", !open);
+      more.textContent = open ? "Show less" : `Show all (${lines} lines)`;
+      more.setAttribute("aria-expanded", String(open));
+      more.setAttribute("aria-label", open ? "Show less" : `Show all, ${lines} lines`);
+    };
+    more.onclick = () => {
+      const open = !shownAll.has(key);
+      if (open) shownAll.add(key); else shownAll.delete(key);
+      set(open);
+      if (!open) b.scrollIntoView({ block: "nearest" });
+    };
+    set(shownAll.has(key));
+    b.append(more);
+  }
+}
+
+
 // E15: while it works, Stop and Send are both there: Send queues the message for after this answer.
 // With nothing typed Send is grey; with 5 queued it is greyed (still focusable) with a hint line.
 function sendState() {
@@ -2027,16 +2085,20 @@ function sendState() {
   }
   send.setAttribute("aria-label", busy ? "Send, goes next after this answer" : "Send");
   send.title = busy ? "Send after this answer" : "Send";
-  send.disabled = !typed;
+  // E16: over the limit Send is off (Stop is not: it never sends the box).
+  const over = limitState(box);
+  send.disabled = !typed || over;
   send.classList.toggle("full", full);
-  send.setAttribute("aria-disabled", full || !typed ? "true" : "false");
+  send.setAttribute("aria-disabled", full || !typed || over ? "true" : "false");
   if (box) box.placeholder = busy ? "Add a message. It sends when this answer ends." : "Ask fastpilot…";
   const hint = document.getElementById("chat-hint");
   if (hint) hint.hidden = !(full && typed);
 }
 
 // E15: Enter or Send: queued while it works, unless 5 are waiting (the hint line says why).
+// E16: nothing goes over the limit (the red line says why).
 function chatSubmit(text) {
+  if (msgLength(text) > MAX_MESSAGE) return;
   if (chatData && chatData.busy && queuedLive() >= 5) {
     const hint = document.getElementById("chat-hint");
     if (hint) hint.hidden = false;
@@ -2067,7 +2129,8 @@ function renderChat() {
   let root = document.getElementById("chat-root");
   if (root && root.dataset.key !== draftKey()) { root.remove(); root = null; }
   if (!root) {
-    const input = h("textarea", { id: "chat-input", rows: "1", maxlength: "4000", placeholder: "Ask fastpilot…", "aria-label": "Message to fastpilot" });
+    // E16: no maxlength: nothing is cut while typing or pasting (the limit is said, not enforced).
+    const input = h("textarea", { id: "chat-input", rows: "1", placeholder: "Ask fastpilot…", "aria-label": "Message to fastpilot" });
     // The page is drawn again when apps or settings load: what is being typed, and the cursor, stay.
     const kept = chatDraft.key === draftKey();
     if (kept) input.value = chatDraft.text;
@@ -2085,6 +2148,9 @@ function renderChat() {
       h("div", { class: "dock col" },
         h("p", { class: "hint info", id: "chat-restored", role: "status", hidden: true }),
         h("div", { class: "box" }, input, h("div", { class: "btnrow" }, stop, send)),
+        h("p", { class: "count", id: "chat-count", hidden: true }),
+        h("p", { class: "over", id: "chat-over", hidden: true }, h("span", { "aria-hidden": "true" }, icon("alert", "sm")), h("span", {})),
+        h("p", { class: "sr", id: "chat-limit-say", "aria-live": "polite" }),
         h("p", { class: "hint", id: "chat-hint", role: "status", hidden: true }, "Wait for the answer, or remove a queued message."),
         h("p", { class: "rule" }, "Passwords are never typed here.")));
     if (chatHost) chatHost.replaceChildren(root); else $body().replaceChildren(root);
@@ -2129,6 +2195,7 @@ function renderChat() {
     log.replaceChildren(...msgs.map((m, i) => chatMsg(m, i === msgs.length - 1)), ...queued.map(queuedMsg));
     // After the answer ended, the removed one's line stays without Undo.
     if (gone) log.append(h("li", { class: "msg bot resl" }, h("div", { class: "res mu", role: "status" }, h("span", { class: "rt" }, "Removed a queued message."))));
+    foldLong(log);
   }
   if (chatNotice && chatNotice.key === draftKey()) {
     log.append(h("li", { class: "msg bot" }, h("div", { class: "res", role: "status" }, h("span", { class: "rk", "aria-hidden": "true" }, icon("stop", "sm")), h("span", { class: "rt" }, chatNotice.message)),
