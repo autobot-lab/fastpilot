@@ -32,9 +32,9 @@ while the test waits. fastpilot is **MIT**-licensed. See the
 
 <img src="docs/images/11-chat-demo-result.png" width="860" alt="The fastpilot dashboard. On the left, the agent Demo shop. In the chat, the answer to 'run the demo tests': All 3 demo tests passed, with one row per test: Fill in the card form (stops before Pay), Add a product to the cart and Check the login, each Passed.">
 
-<img src="docs/images/demo.gif" width="860" alt="A 50-second tour of fastpilot: run the demo tests from Chat, watch the steps on Live, see the answer, pick the AI on the Model tab, make a report, turn on a one-click schedule, and rename an app with Undo.">
+<img src="docs/images/demo.gif" width="860" alt="A 53-second tour of fastpilot: run the demo tests from Chat, type the next message while it works and see it wait in line, watch the steps on Live, see the answer, pick the AI on the Model tab, make a report, turn on a one-click schedule, and rename an app with Undo.">
 
-*A 51-second tour, sped up where the AI is working. It was recorded from the code of 0.7.5, with fastpilot's own demo and Claude as the AI.*
+*A 53-second tour, sped up where the AI is working. It was recorded from the code of 0.7.6, with fastpilot's own demo and Claude as the AI.*
 
 ## Start in 2 steps
 
