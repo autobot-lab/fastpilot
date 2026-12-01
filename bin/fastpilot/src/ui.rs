@@ -304,6 +304,7 @@ pub fn router(state: Arc<Ui>) -> Router {
         .route("/api/doctor", get(doctor_api))
         .route("/api/fix", get(crate::fix::api_state).post(crate::fix::api_change))
         .route("/api/ios/setup", get(crate::iphone::api_state).post(crate::iphone::api_change))
+        .route("/api/ios/apps", get(crate::iphone::api_apps))
         .route("/api/integrations", get(integrations_api))
         .route("/api/apps", get(apps_list).post(apps_change))
         .route("/api/secrets", get(secrets_list).post(secrets_change))

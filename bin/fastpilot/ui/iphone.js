@@ -40,11 +40,75 @@ function teamList(c, s) {
       h("span", { class: "nm" }, h("b", {}, t.name), h("small", {}, t.free ? "Free account" : "Paid team")))));
 }
 
-function stepEl(c, s, onDone) {
+const initials = (n) => n.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("") || "A";
+
+// Line 6: the apps on the phone (read once per card), searchable, the one matching the agent's app
+// selected as Best match; More options takes a bundle id, only one that is on the phone.
+function picker(c, ctx, onDone) {
+  const st = ctx.pick;
+  if (!st.data && !st.loading) {
+    st.loading = true;
+    fetch(`/api/ios/apps?udid=${encodeURIComponent(c.udid)}&agent=${encodeURIComponent(ctx.agent || "")}`)
+      .then(async (r) => { const v = await r.json().catch(() => ({})); st.data = r.ok ? v : { error: v.error || "Could not read the apps on the iPhone." }; })
+      .catch(() => { st.data = { error: "Could not read the apps on the iPhone." }; })
+      .finally(() => { st.loading = false; ctx.draw(); });
+  }
+  if (!st.data) return { body: h("p", { class: "s muted" }, h("span", { class: "spin sm", "aria-hidden": "true" }), " Reading the apps on this iPhone…"), use: null };
+  if (st.data.error) {
+    return { body: h("p", { class: "why" }, st.data.error, " ", h("button", { type: "button", class: "lk", onclick: () => { st.data = null; ctx.draw(); } }, "Try again")), use: null };
+  }
+  const apps = st.data.apps || [];
+  const q = st.query.trim().toLowerCase();
+  const shown = apps.filter((a) => !q || a.name.toLowerCase().includes(q) || a.bundle.toLowerCase().includes(q));
+  const chosen = apps.find((a) => a.bundle === (st.sel || st.data.best)) || (shown.length === 1 ? shown[0] : null);
+  const pick = async (bundle, btn) => {
+    if (btn) btn.disabled = true;
+    try {
+      const r = await act(c.udid, "pick_app", { bundle, agent: ctx.agent || "", card: ctx.cardId || null });
+      toast(r.ok, true);
+      ctx.changing = false;
+    } catch (e) { toast(e.message); }
+    if (btn) btn.disabled = false;
+    onDone();
+  };
+  const use = chosen ? h("button", { type: "button", class: "btn sm p", onclick: (e) => pick(chosen.bundle, e.currentTarget) }, `Use ${chosen.name}`) : null;
+  const search = h("input", { type: "search", class: "srch-in", placeholder: "Search apps on this iPhone", "aria-label": "Search apps on this iPhone", value: st.query,
+    oninput: (e) => { st.query = e.target.value; ctx.draw(); } });
+  const list = h("div", { class: "opts", role: "radiogroup", "aria-label": "Apps on this iPhone",
+    onkeydown: (e) => { if (e.key === "Enter" && chosen) { e.preventDefault(); pick(chosen.bundle, use); } } },
+    shown.map((a) => h("label", { class: "opt" + (chosen && a.bundle === chosen.bundle ? " on" : "") },
+      h("input", { type: "radio", name: "app-" + c.udid, value: a.bundle, checked: !!(chosen && a.bundle === chosen.bundle), onchange: () => { st.sel = a.bundle; ctx.draw(); } }),
+      h("span", { class: "ai", "aria-hidden": "true" }, initials(a.name)),
+      h("span", { class: "nm" }, h("b", {}, a.name), h("small", { class: "mono" }, a.bundle)),
+      a.bundle === st.data.best ? h("span", { class: "tagm" }, "Best match") : null)));
+  const notes = [];
+  if (q && !shown.length) notes.push(h("p", { class: "s" }, `No app called "${st.query.trim()}" on this iPhone. Check the spelling, or install the app on the iPhone first.`));
+  else if (!q && st.data.missing && !st.data.best) notes.push(h("p", { class: "s" }, `${st.data.missing} isn't on this iPhone. Install it (App Store or TestFlight), then it shows here.`));
+  const typed = st.typed.trim();
+  const found = apps.find((a) => a.bundle === typed);
+  const more = st.more
+    ? h("div", { class: "more-box" },
+      h("label", { class: "s", for: "bid-" + c.udid }, "Type a bundle id"),
+      h("div", { class: "fld" },
+        h("input", { id: "bid-" + c.udid, class: "in mono", value: st.typed, spellcheck: "false", autocapitalize: "off", oninput: (e) => { st.typed = e.target.value; ctx.draw(); } }),
+        h("button", { type: "button", class: "btn sm", disabled: !found, onclick: (e) => pick(typed, e.currentTarget) }, "Use this app")),
+      typed && !found ? h("p", { class: "hint" }, "That app isn't on this iPhone.") : null)
+    : h("button", { type: "button", class: "lk more", "aria-expanded": "false", onclick: () => { st.more = true; ctx.draw(); } }, "More options");
+  return { body: [search, notes, list, more], use };
+}
+
+function stepEl(c, s, onDone, ctx) {
   const busy = s.state === "working";
   const glyph = busy ? h("span", { class: "spin sm", "aria-hidden": "true" }) : h("span", { "aria-hidden": "true" }, GLYPH[s.state] || String(s.n));
   let btn = null;
-  if (s.button) {
+  let extra = null;
+  if (s.n === 6 && ctx && (s.button && s.button.action === "pick_app" && s.state === "todo" || ctx.changing && s.state === "done")) {
+    const p = picker(c, ctx, onDone);
+    extra = p.body;
+    btn = p.use;
+  } else if (s.n === 6 && ctx && s.state === "done") {
+    btn = h("button", { type: "button", class: "lk", onclick: () => { ctx.changing = true; ctx.draw(); } }, "Change");
+  } else if (s.button) {
     const waiting = s.state === "waiting";
     btn = h("button", {
       type: "button",
@@ -76,7 +140,8 @@ function stepEl(c, s, onDone) {
       h("p", { class: s.why ? "why" : null }, s.why ? [h("b", {}, s.why), " "] : null, s.text,
         s.since_ms ? [" ", h("span", { class: "tm", "data-since": String(s.since_ms), "aria-hidden": "true" }, clock(s.since_ms))] : null),
       s.hint ? h("p", { class: "hint-l" }, s.hint) : null,
-      s.teams && s.teams.length ? teamList(c, s) : null),
+      s.teams && s.teams.length ? teamList(c, s) : null,
+      extra),
     btn || copy ? h("div", { class: "act" }, btn, copy) : null);
 }
 
@@ -88,14 +153,14 @@ function clock(since) {
 }
 setInterval(() => document.querySelectorAll(".sc .tm[data-since]").forEach((t) => { t.textContent = clock(Number(t.dataset.since)); }), 1000);
 
-function body(c, onDone) {
+function body(c, onDone, ctx) {
   const pill = c.ready ? h("span", { class: "pill dn" }, "Ready") : h("span", { class: "pill" }, `${c.done} of ${c.steps.length} done`);
   return [
     h("div", { class: "hd" },
       h("span", { class: "ico", "aria-hidden": "true" }, icon("device")),
       h("div", {}, h("b", {}, "Set up this iPhone"), h("small", {}, `${c.name} · iOS ${c.os}`)),
       pill),
-    h("ol", { class: "sts" }, c.steps.map((s) => stepEl(c, s, onDone))),
+    h("ol", { class: "sts" }, c.steps.map((s) => stepEl(c, s, onDone, ctx))),
     h("div", { class: "ft", role: "status", "aria-live": "polite" },
       h("span", { class: "dotp", "aria-hidden": "true" }),
       c.ready ? `${c.name} is ready for tests.` : "fastpilot checks these again by itself every few seconds. You do not need to press anything after a step."),
@@ -127,10 +192,11 @@ async function poll() {
   timer = setTimeout(poll, EVERY);
 }
 
-// The card for phone `udid`, live while it is on screen.
-function card(udid) {
+// The card for phone `udid`, live while it is on screen. `opts`: the agent it picks the app for, and
+// the Chat card it is (Chat goes on with the request once the phone is ready).
+function card(udid, opts) {
   const el = h("section", { class: "sc", "aria-label": "Set up this iPhone", "data-udid": udid });
-  const entry = { el, udid, draw: null };
+  const entry = { el, udid, draw: null, agent: (opts || {}).agent || "", cardId: (opts || {}).card || null, changing: false, pick: { data: null, loading: false, query: "", sel: null, more: false, typed: "" } };
   entry.draw = () => {
     const c = last.get(udid);
     if (!c) {
@@ -140,8 +206,11 @@ function card(udid) {
     }
     // Keep focus on the same button across a redraw.
     const focused = document.activeElement && el.contains(document.activeElement) ? [...el.querySelectorAll("button,input")].indexOf(document.activeElement) : -1;
-    el.replaceChildren(...body(c, () => { clearTimeout(timer); poll(); }));
-    if (focused >= 0) el.querySelectorAll("button,input")[focused]?.focus();
+    el.replaceChildren(...body(c, () => { clearTimeout(timer); poll(); }, entry));
+    if (focused >= 0) {
+      const f = el.querySelectorAll("button,input")[focused];
+      if (f) { f.focus(); if (f.tagName === "INPUT" && f.type !== "radio") { try { f.setSelectionRange(f.value.length, f.value.length); } catch (_) { /* not a text field */ } } }
+    }
   };
   entry.draw();
   cards.add(entry);
@@ -166,14 +235,15 @@ function rows(phones, off) {
   const out = [];
   for (const p of phones || []) {
     last.set(p.udid, p);
-    const state = p.ready ? "ready for tests" : p.plugged_in ? "plugged in · set up iPhone testing first" : "not plugged in · set up iPhone testing first";
+    const app = p.ready ? ((p.steps || []).find((s) => s.n === 6) || {}).text || "" : "";
+    const state = p.ready ? "ready for tests" + (app ? " · " + app.split(" · ")[0] : "") : p.plugged_in ? "plugged in · set up iPhone testing first" : "not plugged in · set up iPhone testing first";
     const shown = open.has(p.udid);
     out.push(h("div", { class: "row dev-line", "data-kind": "iphone", "data-udid": p.udid },
       h("div", {}, h("div", { class: "t" }, h("span", { class: "dot " + (p.ready ? "ok" : "warn"), "aria-hidden": "true" }), p.name),
         h("div", { class: "s" }, `iOS ${p.os} · ${state}`)),
-      p.ready ? h("span", { class: "s" }, "Ready")
+      p.ready && !shown ? h("span", { class: "s" }, h("span", { class: "dot ok", "aria-hidden": "true" }), "Ready ", h("button", { type: "button", class: "lk", onclick: () => { open.add(p.udid); window.dispatchEvent(new Event("iphone-setup-toggle")); } }, "Change app"))
         : h("button", { type: "button", class: "btn sm p", "aria-expanded": String(shown), onclick: () => { if (shown) open.delete(p.udid); else open.add(p.udid); window.dispatchEvent(new Event("iphone-setup-toggle")); } }, shown ? "Hide steps" : "Set up this iPhone")));
-    if (shown) out.push(card(p.udid));
+    if (shown) out.push(card(p.udid, { agent: window.Shell ? Shell.agent() : "" }));
   }
   return out;
 }

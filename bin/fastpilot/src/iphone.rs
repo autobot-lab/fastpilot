@@ -61,6 +61,9 @@ async fn read() -> Value {
             if let Some(j) = jobs.get(&d.udid) {
                 setup::with_job(&mut c, j);
             }
+            if let Some(a) = setup::picked_app(&d.udid) {
+                setup::with_app(&mut c, &a.name, &a.bundle);
+            }
             c
         })
         .collect();
@@ -88,8 +91,8 @@ pub async fn api_change(axum::Json(body): axum::Json<Value>) -> Response {
         return refuse(StatusCode::NOT_FOUND, "That iPhone is not plugged in or not paired with this Mac.");
     };
     let action = body["action"].as_str().unwrap_or("");
-    // Only a button the card shows now.
-    let shown = phone["steps"].as_array().into_iter().flatten().any(|s| s["button"]["action"].as_str() == Some(action) && s["state"] != "waiting");
+    // Only a button the card shows now (an app is picked again with Change once line 6 is done).
+    let shown = phone["steps"].as_array().into_iter().flatten().any(|s| (s["button"]["action"].as_str() == Some(action) && s["state"] != "waiting") || (action == "pick_app" && s["n"] == 6 && s["state"] == "done"));
     if !shown {
         return refuse(StatusCode::CONFLICT, "That step is not ready yet, or already done.");
     }
@@ -101,6 +104,16 @@ pub async fn api_change(axum::Json(body): axum::Json<Value>) -> Response {
             setup::choose_team(&teams, body["team"].as_str().unwrap_or(""))
         }
         "install_helper" => start_install(udid).await,
+        "pick_app" => {
+            let name = phone["name"].as_str().unwrap_or("The iPhone").to_owned();
+            match pick_app(udid, &name, body["bundle"].as_str().unwrap_or(""), body["agent"].as_str().unwrap_or(""), body["card"].as_str()).await {
+                Ok((line, continued)) => {
+                    forget();
+                    return axum::Json(json!({ "ok": line, "continued": continued })).into_response();
+                }
+                Err(e) => Err(e),
+            }
+        }
         _ => Err("Unknown step.".to_owned()),
     };
     forget();
@@ -108,6 +121,84 @@ pub async fn api_change(axum::Json(body): axum::Json<Value>) -> Response {
         Ok(ok) => axum::Json(json!({ "ok": ok })).into_response(),
         Err(e) => refuse(StatusCode::CONFLICT, &e),
     }
+}
+
+/// The apps on each phone, read when line 6 asks (it opens a connection to the phone), kept 30 s.
+static APPS: Mutex<std::collections::BTreeMap<String, (Instant, Vec<setup::PhoneApp>)>> = Mutex::new(std::collections::BTreeMap::new());
+
+async fn phone_apps(udid: &str, fresh: bool) -> Result<Vec<setup::PhoneApp>, String> {
+    if !fresh
+        && let Some((at, list)) = APPS.lock().unwrap_or_else(|p| p.into_inner()).get(udid)
+        && at.elapsed() < Duration::from_secs(30)
+    {
+        return Ok(list.clone());
+    }
+    let v = fastpilot_ios::device::devicectl_json_within(&["device", "info", "apps", "--device", udid], 30).await.map_err(|_| "Could not read the apps on the iPhone. Unlock it and keep it plugged in.".to_owned())?;
+    if devicectl_error(&v).is_some() {
+        return Err("Could not read the apps on the iPhone. Unlock it and keep it plugged in.".into());
+    }
+    let list = setup::parse_apps(&v);
+    APPS.lock().unwrap_or_else(|p| p.into_inner()).insert(udid.to_owned(), (Instant::now(), list.clone()));
+    Ok(list)
+}
+
+/// The name the agent's app goes by, for `Best match` (its app, else the agent's own name).
+fn wanted_name(agent: &str) -> String {
+    let a = crate::agents::get_or_default(agent);
+    crate::agents::app_of(&a).map(|x| x.name).unwrap_or(a.name)
+}
+
+/// `GET /api/ios/apps?udid=&agent=`: the apps on a listed phone whose line 6 is open, by name, with
+/// the one matching the agent's app (`best`), else the name looked for (`missing`). Shown only:
+/// nothing about the phone's other apps is stored.
+pub async fn api_apps(axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let udid = q.get("udid").map(String::as_str).unwrap_or("");
+    let v = state().await;
+    let open = v["phones"].as_array().into_iter().flatten().filter(|p| p["udid"].as_str() == Some(udid)).flat_map(|p| p["steps"].as_array().cloned().unwrap_or_default()).any(|s| s["n"] == 6 && (s["state"] == "todo" || s["state"] == "done"));
+    if !open {
+        return refuse(StatusCode::CONFLICT, "Finish the steps above first.");
+    }
+    match phone_apps(udid, false).await {
+        Ok(apps) => {
+            let (best, missing) = setup::best_match(&apps, &wanted_name(q.get("agent").map(String::as_str).unwrap_or("")));
+            axum::Json(json!({ "apps": apps, "best": best.map(|b| b.bundle.clone()), "missing": missing })).into_response()
+        }
+        Err(e) => refuse(StatusCode::CONFLICT, &e),
+    }
+}
+
+/// Use `bundle` (on the phone's list) for phone `udid`: remembered for the phone, added as an iPhone
+/// app under `agent` (next to a website it has, F7). From a Chat card, Chat then goes on with the
+/// request that asked for the phone. `(line, continued)`.
+async fn pick_app(udid: &str, phone: &str, bundle: &str, agent: &str, card: Option<&str>) -> Result<(String, bool), String> {
+    if !setup::valid_bundle(bundle) {
+        return Err("That app isn't on this iPhone.".into());
+    }
+    let mut apps = phone_apps(udid, false).await?;
+    if !apps.iter().any(|a| a.bundle == bundle) {
+        apps = phone_apps(udid, true).await?;
+    }
+    let app = apps.into_iter().find(|a| a.bundle == bundle).ok_or("That app isn't on this iPhone.")?;
+    // The agent the card is for: a Chat card's own chat, else the one the page names.
+    let agent = match card.and_then(crate::chat::card_agent) {
+        Some(a) => a,
+        None => crate::agents::get_or_default(agent).id,
+    };
+    let record = match crate::apps::list().into_iter().find(|a| a.targets.ios.as_deref() == Some(bundle)) {
+        Some(a) => a,
+        None => crate::apps::add(&app.name, crate::apps::Targets { ios: Some(bundle.to_owned()), ..Default::default() })?,
+    };
+    let beside = crate::agents::add_phone_app(&agent, &record.id)?;
+    setup::pick_app(udid, &app)?;
+    let mut line = format!("{phone} is ready for tests. I will use {} ({bundle}).", app.name);
+    if beside {
+        line.push_str(&format!(" Added {} as an iPhone app. Your website app is unchanged.", app.name));
+    }
+    let continued = match card {
+        Some(id) => crate::chat::iphone_ready(id, &line, &format!("{phone} is ready for tests with {} ({bundle}).", app.name)).unwrap_or(false),
+        None => false,
+    };
+    Ok((line, continued))
 }
 
 /// The helper installs, by phone: the one running and the last one that ended (failed or done).

@@ -29,7 +29,8 @@ case "$1" in
     out=""; prev=""; for a in "$@"; do [ "$prev" = "-j" ] && out="$a"; prev="$a"; done
     case "$2 $3" in
       "list devices") cp "$FAKE/devices.json" "$out";;
-      "device info") echo '{"result":{"passcodeRequired":false}}' > "$out";;
+      "device info")
+        if [ "$4" = "apps" ]; then cp "$FAKE/apps.json" "$out"; else echo '{"result":{"passcodeRequired":false}}' > "$out"; fi;;
       "device install")
         [ -e "$FAKE/install-fails" ] && { echo '{"info":{"outcome":"failed"},"error":{"userInfo":{"NSLocalizedDescription":{"string":"The device is locked."}}}}' > "$out"; exit 1; }
         echo '{"info":{"outcome":"success"},"result":{}}' > "$out";;
@@ -72,6 +73,14 @@ const OPEN: &str = "#!/bin/bash\necho \"open $*\" >> \"$FAKE/calls.log\"\n";
 
 const DEVICES: &str = r#"{"info":{"jsonVersion":2},"result":{"devices":[{"connectionProperties":{"pairingState":"paired","tunnelState":"disconnected","transportType":"wired"},"deviceProperties":{"name":"Yogi's iPhone","osVersionNumber":"27.2.1","developerModeStatus":"enabled","ddiServicesAvailable":false},"hardwareProperties":{"platform":"iOS","udid":"00008140-000A1C2E3F45001E"}}]}}"#;
 
+/// The phone's apps: the user's own, Apple's, fastpilot's helper and a hidden one.
+const APPS: &str = r#"{"info":{"outcome":"success"},"result":{"apps":[
+{"bundleIdentifier":"com.tokopedia.tkpd","name":"Tokopedia","hidden":false,"appClip":false},
+{"bundleIdentifier":"com.apple.mobilesafari","name":"Safari","hidden":false},
+{"bundleIdentifier":"com.motmaina.customer","name":"Motmaina","hidden":false,"appClip":false},
+{"bundleIdentifier":"dev.fastpilot.m0a1b2c3d.runner","name":"FastpilotHost"},
+{"bundleIdentifier":"com.secret.hidden","name":"Hidden","hidden":true}]}}"#;
+
 const TEAMS_ONE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
 <key>IDEProvisioningTeamByIdentifier</key><dict><key>4A1B-ACCOUNT</key><array>
 <dict><key>isFreeProvisioningTeam</key><true/><key>teamID</key><string>ABCDE12345</string><key>teamName</key><string>Yogi A.</string><key>teamType</key><string>Personal Team</string></dict>
@@ -98,6 +107,7 @@ fn fakes(home: &Path) -> (String, std::path::PathBuf) {
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).expect("chmod");
     }
     std::fs::write(fake.join("devices.json"), DEVICES).expect("devices");
+    std::fs::write(fake.join("apps.json"), APPS).expect("apps");
     std::fs::write(fake.join("sdk"), "18.1\n").expect("sdk");
     std::fs::write(fake.join("xcode"), "16.1").expect("xcode");
     (format!("{}:/usr/bin:/bin", bin.display()), fake)
@@ -443,6 +453,119 @@ fn install_helper_builds_signs_and_installs_without_a_source_tree() {
     std::fs::write(fake.join("build-fails"), "").expect("fails");
     let again: Value = serde_json::from_str(&std::fs::read_to_string(ios.join("setup.json")).expect("setup.json")).expect("json");
     assert_eq!(again["prefix"].as_str(), Some(prefix.as_str()));
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A helper already on the phone for 7 days, as Install helper leaves it.
+fn helper_built(home: &Path) {
+    let p = home.join(".fastpilot/ios/build-device/Build/Products");
+    let exp = std::process::Command::new("date").args(["-u", "-v+7d", "+%Y-%m-%dT%H:%M:%SZ"]).output().expect("date");
+    let exp = String::from_utf8_lossy(&exp.stdout).trim().to_owned();
+    for app in ["FastpilotHost", "FastpilotRunner-Runner"] {
+        let dir = p.join(format!("Debug-iphoneos/{app}.app"));
+        std::fs::create_dir_all(&dir).expect("app");
+        let profile = format!("0junk<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>ExpirationDate</key><date>{exp}</date><key>ProvisionedDevices</key><array><string>{UDID}</string></array><key>TeamIdentifier</key><array><string>ABCDE12345</string></array></dict></plist>sig");
+        std::fs::write(dir.join("embedded.mobileprovision"), profile).expect("profile");
+    }
+    std::fs::write(p.join("FastpilotRunnerDevice_iphoneos27.1-arm64.xctestrun"), "").expect("xctestrun");
+}
+
+fn wait_chat(ui: &Ui, agent: &str) -> Value {
+    let until = Instant::now() + Duration::from_secs(90);
+    loop {
+        let v = json_of(&request(ui, "GET", &format!("/api/chat?agent={agent}"), "").1);
+        if v["busy"] == false && v["messages"].as_array().is_some_and(|m| !m.is_empty()) {
+            return v;
+        }
+        assert!(Instant::now() < until, "the bot did not finish: {v}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// E17 PR 3: line 6 lists the apps on the phone (not Apple's, not the helper, not hidden ones),
+/// with the app matching the agent's app as Best match; only an app on the phone can be picked
+/// (also a typed bundle id); picking it adds an iPhone app next to the agent's website app (F7),
+/// remembers it for the phone, makes the phone ready, and Chat goes on with the request that asked
+/// for the phone.
+#[test]
+fn the_app_comes_from_the_phone_and_chat_goes_on() {
+    if !no_checkout_build() {
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("fdd-device-e17-apps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let (path, fake) = fakes(&home);
+    std::fs::write(fake.join("sdk"), "27.1\n").expect("sdk");
+    std::fs::write(fake.join("xcode"), "27.1").expect("xcode");
+    std::fs::write(fake.join("teams.plist"), TEAMS_ONE).expect("teams");
+    helper_built(&home);
+    let ui = start(&home, &path, &fake);
+    let post = |path: &str, body: Value| {
+        let (st, text) = request(&ui, "POST", path, &body.to_string());
+        (st, json_of(&text))
+    };
+    // A website agent for Motmaina.
+    let (st, made) = post("/api/agents", json!({ "action": "create", "agent": { "id": "", "name": "Motmaina QA", "job": "Tests the Motmaina shop.", "devices": ["web"], "app": "https://web-stg.motmaina.com/ar/", "instructions": [], "blocked": [], "provider": null, "model": null, "skills": [] } }));
+    assert_eq!(st, 200, "{made}");
+    let agent = made["agent"]["id"].as_str().expect("agent id").to_owned();
+    let before = made["agent"]["app"].clone();
+    assert!(before.as_str().is_some_and(|a| !a.is_empty()), "{made}");
+
+    let p = phone(&ui);
+    assert_eq!(states(&p), ["done", "done", "done", "done", "done", "todo"], "{p}");
+    assert!(!calls(&fake).contains("info apps"), "the card asks the phone for its apps only when line 6 shows the list");
+
+    // The list from the phone, with Best match for the agent's app.
+    let (st, body) = request(&ui, "GET", &format!("/api/ios/apps?udid={UDID}&agent={agent}"), "");
+    assert_eq!(st, 200, "{body}");
+    let v = json_of(&body);
+    let names: Vec<&str> = v["apps"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect();
+    assert_eq!(names, ["Motmaina", "Tokopedia"], "{v}");
+    assert_eq!(v["best"], "com.motmaina.customer");
+    let v = json_of(&request(&ui, "GET", &format!("/api/ios/apps?udid={UDID}&agent=default"), "").1);
+    assert_eq!((v["best"].is_null(), v["missing"].is_null()), (true, true), "My tester has no app to match: {v}");
+
+    // Only an app on the phone, also when typed under More options.
+    for bundle in ["com.not.there", "bad id;rm", "com.secret.hidden", "com.apple.mobilesafari"] {
+        let (st, r) = post("/api/ios/setup", json!({ "udid": UDID, "action": "pick_app", "bundle": bundle, "agent": agent }));
+        assert!(st == 409 && r["error"] == "That app isn't on this iPhone.", "{bundle}: {st} {r}");
+    }
+
+    // Chat asked for the phone; the card's pick makes it ready and Chat goes on.
+    let (st, r) = post("/api/chat", json!({ "agent": agent, "message": "check my real device" }));
+    assert_eq!(st, 200, "{r}");
+    let chat = wait_chat(&ui, &agent);
+    let card = chat["messages"].as_array().into_iter().flatten().flat_map(|m| m["proposals"].as_array().cloned().unwrap_or_default()).find(|p| p["kind"] == "iphone_setup");
+    // The phone is not ready (no app yet), so a session says setup needed again: the card is there.
+    let card = card.unwrap_or_else(|| panic!("a setup card: {chat}"));
+    let (st, r) = post("/api/ios/setup", json!({ "udid": UDID, "action": "pick_app", "bundle": "com.motmaina.customer", "agent": "default", "card": card["id"] }));
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["ok"], "Yogi's iPhone is ready for tests. I will use Motmaina (com.motmaina.customer). Added Motmaina as an iPhone app. Your website app is unchanged.", "{r}");
+    assert_eq!(r["continued"], true, "{r}");
+    let chat = wait_chat(&ui, &agent);
+    let users: Vec<&str> = chat["messages"].as_array().into_iter().flatten().filter(|m| m["role"] == "user").filter_map(|m| m["text"].as_str()).collect();
+    assert_eq!(users, ["check my real device", "Yogi's iPhone is ready for tests with Motmaina (com.motmaina.customer). Continue with my earlier request: check my real device"], "{chat}");
+    let card = chat["messages"].as_array().into_iter().flatten().flat_map(|m| m["proposals"].as_array().cloned().unwrap_or_default()).find(|p| p["id"] == card["id"]).expect("card");
+    assert_eq!((card["status"].as_str(), card["note"].as_str()), (Some("applied"), r["ok"].as_str()), "{card}");
+    // A second pick from the same card does not send the request again.
+    let (_, again) = post("/api/ios/setup", json!({ "udid": UDID, "action": "pick_app", "bundle": "com.motmaina.customer", "agent": agent, "card": card["id"] }));
+    assert_eq!(again["continued"], false, "{again}");
+
+    // Ready; the website app is unchanged, the iPhone app is next to it; remembered for the phone.
+    let p = phone(&ui);
+    assert_eq!((p["ready"].as_bool(), p["steps"][5]["text"].as_str()), (Some(true), Some("Motmaina · com.motmaina.customer")), "{p}");
+    let agents = json_of(&request(&ui, "GET", "/api/agents", "").1);
+    let a = agents["agents"].as_array().into_iter().flatten().map(|x| x["agent"].clone()).find(|a| a["id"] == agent.as_str()).unwrap_or_else(|| panic!("agent: {agents}"));
+    assert_eq!(a["app"], before, "the website app stays: {a}");
+    assert_eq!(a["phone_apps"].as_array().map(Vec::len), Some(1), "{a}");
+    assert!(a["devices"].as_array().is_some_and(|d| d.iter().any(|x| x == "iphone")), "{a}");
+    let apps = json_of(&request(&ui, "GET", "/api/apps", "").1);
+    assert!(apps["apps"].as_array().into_iter().flatten().any(|x| x["name"] == "Motmaina" && x["targets"]["ios"] == "com.motmaina.customer"), "{apps}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.join(".fastpilot/ios/setup.json")).expect("setup.json")).expect("json");
+    assert_eq!(saved["apps"][UDID]["bundle"], "com.motmaina.customer");
+    assert!(!saved.to_string().contains("tokopedia"), "the phone's other apps are not stored: {saved}");
     drop(ui);
     let _ = std::fs::remove_dir_all(&home);
 }
