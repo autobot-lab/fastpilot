@@ -45,5 +45,6 @@ Each known problem says what to do next:
 | No iPhone simulator runtime | … open Xcode › Settings › Components, add an iOS simulator … |
 | Any other build error | The test runner did not build, the last lines from Xcode, and the full log in `~/.fastpilot/ios-runner/build.log`. |
 
-Physical iPhones still need a signed build from a checkout (`ios-runner/build.sh --device`), see
-[real-devices.md](real-devices.md).
+A plugged-in iPhone has its own setup, with buttons, on the Device page (**Set up this iPhone**, fastpilot
+0.7.6 and later); see [real-devices.md](real-devices.md). Before 0.7.6 it needed a signed build from a
+checkout (`ios-runner/build.sh --device`), which still works.
