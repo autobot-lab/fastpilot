@@ -134,8 +134,6 @@ fn chat_runs_checks_and_changes_only_what_the_user_clicks() {
 
     let (st, body) = post("/api/chat", json!({ "message": "tes login lalu buat jadwal harian, dan blokir tombol Bayar" }));
     assert_eq!(st, 200, "{body}");
-    let (st, body) = post("/api/chat", json!({ "message": "satu lagi" }));
-    assert!(st == 409 && body.contains("still answering"), "one message at a time: {st} {body}");
     let v = wait_idle(&ui);
     let bot = &v["messages"][1];
     assert_eq!(bot["role"], "bot", "{v}");
@@ -2498,4 +2496,128 @@ fn each_chat_works_in_its_own_agents_app() {
     assert!(set_in(&mine) && !set_in(&theirs), "saved in My tester's app only");
     drop(ui);
     let _ = std::fs::remove_dir_all(home);
+}
+
+/// The log of what the stand-in Claude Code got, oldest first: (argv, prompt).
+fn claude_calls(home: &Path) -> Vec<(Vec<String>, String)> {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(home.join("claude-log")).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect()).unwrap_or_default();
+    files.sort();
+    files
+        .iter()
+        .map(|p| {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(p).expect("read")).expect("json");
+            (v["argv"].as_array().expect("argv").iter().filter_map(Value::as_str).map(str::to_owned).collect(), v["prompt"].as_str().unwrap_or("").to_owned())
+        })
+        .collect()
+}
+
+/// E15 (v0.7.6, user-reported): Chat takes the next message while an answer works. It is queued
+/// (not "The bot is still answering"), shown in the chat state and the sidebar, checked like any
+/// message (secrets, at most 5), can be removed and put back, and all queued messages go to the bot
+/// as ONE next turn, in order, with `--resume`. Stop ends the answer and sends the queue next. A
+/// queue left when `fastpilot ui` stops comes back as text for the box after a restart, unsent.
+#[test]
+fn chat_queues_messages_sent_while_it_answers_and_sends_them_as_the_next_turn() {
+    let home = std::env::temp_dir().join(format!("fp-chat-e15-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".fastpilot")).expect("home");
+    let env = [("FAKE_CHAT_DELAY_MS", "4000"), ("FAKE_CHAT_ERROR_DELAY_MS", "3000"), ("FAKE_CHAT_NO_RUN", "1")];
+    let ui = start_ui_with(&home, &env);
+    let post = |ui: &Ui, body: Value| request(ui.port, "POST", "/api/chat", &ui.cookie, &body.to_string(), true);
+
+    let (st, body) = post(&ui, json!({ "message": "check the shop please" }));
+    assert_eq!(st, 200, "{body}");
+    let chat = serde_json::from_str::<Value>(&body).expect("json")["chat"].as_str().expect("chat").to_owned();
+    // Before E15: 409 "The bot is still answering the last message."
+    let (st, body) = post(&ui, json!({ "chat": chat, "message": "the iPhone is connected, use the real device" }));
+    assert_eq!(st, 200, "a message while the bot answers is queued: {body}");
+    let v: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!((v["busy"].as_bool(), v["queued"][0]["text"].as_str()), (Some(true), Some("the iPhone is connected, use the real device")), "{v}");
+    let (st, body) = post(&ui, json!({ "chat": chat, "message": "and also check the refund" }));
+    assert_eq!(st, 200, "{body}");
+    // Checked when queued, with today's words.
+    let (st, body) = post(&ui, json!({ "chat": chat, "message": "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" }));
+    assert!(st == 409 && body.contains("looks like a password, key or token"), "{st} {body}");
+    // At most 5 queued; a 6th is refused with the hint line.
+    for t in ["three", "four", "five"] {
+        assert_eq!(post(&ui, json!({ "chat": chat, "message": t })).0, 200);
+    }
+    let (st, body) = post(&ui, json!({ "chat": chat, "message": "six" }));
+    assert!(st == 409 && body.contains("Wait for the answer, or remove a queued message."), "{st} {body}");
+    // Remove (soft) and Undo while the answer still works; the removed ones are never sent.
+    let ids: Vec<String> = serde_json::from_str::<Value>(&request(ui.port, "GET", &format!("/api/chat?chat={chat}"), &ui.cookie, "", false).1).expect("json")["queued"].as_array().expect("queued").iter().map(|q| q["id"].as_str().expect("id").to_owned()).collect();
+    assert_eq!(ids.len(), 5);
+    for id in &ids[2..] {
+        let (st, body) = post(&ui, json!({ "chat": chat, "action": "unqueue", "id": id }));
+        assert!(st == 200 && body.contains("Removed a queued message."), "{st} {body}");
+    }
+    let (st, body) = post(&ui, json!({ "chat": chat, "action": "requeue", "id": ids[4] }));
+    assert_eq!(st, 200, "{body}");
+    let (st, _) = post(&ui, json!({ "chat": chat, "action": "unqueue", "id": ids[4] }));
+    assert_eq!(st, 200);
+    // A reload (or a second tab) sees the queue; the sidebar says how many.
+    let v: Value = serde_json::from_str(&request(ui.port, "GET", &format!("/api/chat?chat={chat}"), &ui.cookie, "", false).1).expect("json");
+    let live: Vec<&str> = v["queued"].as_array().expect("queued").iter().filter(|q| q["removed"] != true).filter_map(|q| q["text"].as_str()).collect();
+    assert_eq!(live, ["the iPhone is connected, use the real device", "and also check the refund"], "{v}");
+    let side: Value = serde_json::from_str(&request(ui.port, "GET", "/api/chats?agent=default", &ui.cookie, "", false).1).expect("json");
+    assert_eq!(side["chats"][0]["queued"], 2, "{side}");
+
+    // The answer ends: exactly one new turn, resumed, with both queued messages in order.
+    let v = wait_idle(&ui);
+    let calls = claude_calls(&home);
+    assert_eq!(calls.len(), 2, "one turn for the queue: {calls:?}");
+    let (argv, prompt) = &calls[1];
+    assert!(argv.iter().any(|a| a == "--resume"), "{argv:?}");
+    assert!(prompt.ends_with("the iPhone is connected, use the real device\n\nand also check the refund"), "{prompt}");
+    assert!(!prompt.contains("three") && !prompt.contains("five"), "removed ones are not sent: {prompt}");
+    let roles: Vec<String> = v["messages"].as_array().expect("messages").iter().map(|m| format!("{}:{}", m["role"].as_str().unwrap_or(""), m["text"].as_str().unwrap_or("").chars().take(12).collect::<String>())).collect();
+    assert_eq!(roles.len(), 5, "{roles:?}");
+    assert!(roles[2].starts_with("user:the iPhone") && roles[3].starts_with("user:and also") && roles[4].starts_with("bot:"), "each queued message is its own bubble: {roles:?}");
+    assert!(v["queued"].as_array().is_some_and(Vec::is_empty), "{v}");
+    // Undo after the answer ended: gone, with a plain reason.
+    let (st, body) = post(&ui, json!({ "chat": chat, "action": "requeue", "id": ids[2] }));
+    assert!(st == 409 && body.contains("removed message is gone"), "{st} {body}");
+
+    // Stop with a queued message: the answer stops and the queued message is sent next.
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": "a long check" })).0, 200);
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": "never mind, check the cart" })).0, 200);
+    // Stop once its Claude Code is working (it ends with the answer, as today).
+    let until = Instant::now() + Duration::from_secs(30);
+    while claude_calls(&home).len() < 3 {
+        assert!(Instant::now() < until, "the answer did not start");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (st, body) = post(&ui, json!({ "chat": chat, "action": "stop" }));
+    assert_eq!(st, 200, "{body}");
+    let v = wait_idle(&ui);
+    let calls = claude_calls(&home);
+    assert_eq!(calls.len(), 4, "the stopped turn and the queued one: {calls:?}");
+    assert!(calls[3].1.ends_with("never mind, check the cart") && calls[3].0.iter().any(|a| a == "--resume"), "{:?}", calls[3]);
+    let msgs = v["messages"].as_array().expect("messages");
+    let stopped = msgs.iter().find(|m| m["stopped"] == true).expect("a stopped answer");
+    assert_eq!(stopped["queue_sent"], 1, "Stopped. Sending your queued message now: {stopped}");
+
+    // An answer that ends with an error (Claude itself): the queue goes back to the box, unsent.
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": "this one fails FAKE_API_ERROR" })).0, 200);
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": "after the error" })).0, 200);
+    let v = wait_idle(&ui);
+    assert_eq!((v["restored"]["text"].as_str(), v["restored"]["why"].as_str()), (Some("after the error"), Some("error")), "{v}");
+    assert_eq!(claude_calls(&home).len(), 5, "the queue is not sent after an error");
+
+    // `fastpilot ui` stops with a queue: after the restart the text is back for the box, not sent.
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": "one more check" })).0, 200);
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": "left behind" })).0, 200);
+    drop(ui);
+    let before = claude_calls(&home).len();
+    let ui = start_ui_with(&home, &env);
+    let v: Value = serde_json::from_str(&request(ui.port, "GET", &format!("/api/chat?chat={chat}"), &ui.cookie, "", false).1).expect("json");
+    assert_eq!((v["busy"].as_bool(), v["restored"]["text"].as_str(), v["restored"]["why"].as_str()), (Some(false), Some("left behind"), Some("restart")), "{v}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(claude_calls(&home).len(), before, "never sent by itself");
+    // Sending clears it (the person sends it from the box).
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": "left behind" })).0, 200);
+    let v = wait_idle(&ui);
+    assert!(v["restored"].is_null(), "{v}");
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&home);
 }

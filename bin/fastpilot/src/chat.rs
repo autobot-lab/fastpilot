@@ -182,7 +182,31 @@ struct Chat {
     phone_last: Option<&'static str>,
     /// F2: runs this chat started that have not ended yet (their result is posted here).
     runs: usize,
+    /// E15: what the person sent while an answer was working, oldest first; sent together as the
+    /// next turn when the answer ends (also after Stop).
+    queue: Vec<Queued>,
+    /// E15: unsent follow-ups put back in the message box (after a restart, an answer that ended in
+    /// an error, or Stop all): `{id, text, why}`, until the next message of this chat.
+    restored: Option<Value>,
+    /// E15: Stop all ended this answer: its queue goes back to the box, not to the bot.
+    hold_queue: bool,
+    /// E15: stopped answers whose queue was sent right after (bot message id, how many).
+    sent_after_stop: Vec<(u64, usize)>,
 }
+
+/// E15: a follow-up waiting for the answer in progress. `removed`: Remove was clicked (Undo puts it
+/// back while the answer still works).
+#[derive(Clone, Serialize)]
+struct Queued {
+    id: String,
+    text: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    removed: bool,
+}
+
+/// E15: follow-ups a chat keeps while an answer works.
+const MAX_QUEUED: usize = 5;
+const QUEUE_FULL: &str = "Wait for the answer, or remove a queued message.";
 
 impl Chat {
     fn agent_id(&self) -> String {
@@ -246,8 +270,12 @@ fn open(agent: &str, id: &str) -> Option<String> {
     let doc = fastpilot_memory::history::History::from_env().chat(id)?;
     let past: Vec<Value> = doc["messages"].as_array().cloned().unwrap_or_default();
     let next = past.iter().filter_map(|m| m["id"].as_u64()).max().unwrap_or(0);
+    // E15: follow-ups not sent before this dashboard stopped come back in the box, never sent by
+    // themselves (at most what a chat can queue, each within the message limit).
+    let unsent: Vec<String> = doc["unsent"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim).filter(|t| !t.is_empty() && t.chars().count() <= 4000).take(MAX_QUEUED).map(str::to_owned).collect();
+    let restored = (!unsent.is_empty()).then(|| json!({ "id": format!("r{}", change::now_ms()), "text": unsent.join("\n\n"), "why": "restart" }));
     let mut map = CHATS.lock().unwrap_or_else(|p| p.into_inner());
-    map.entry(id.to_owned()).or_insert_with(|| Chat { agent: agent.to_owned(), past, next, session: doc["session"].as_str().and_then(session_id), ..Default::default() });
+    map.entry(id.to_owned()).or_insert_with(|| Chat { agent: agent.to_owned(), past, next, session: doc["session"].as_str().and_then(session_id), restored, ..Default::default() });
     Some(id.to_owned())
 }
 
@@ -280,6 +308,7 @@ pub fn state(agent: &str, chat: Option<&str>) -> Value {
 fn state_of(key: &str) -> Value {
     let c = chat_of(key);
     let (past, mut msgs, busy, agent, running) = (c.past.clone(), c.msgs.clone(), c.busy, c.agent_id(), c.runs > 0);
+    let (queued, restored, sent_after_stop) = (c.queue.clone(), c.restored.clone(), c.sent_after_stop.clone());
     drop(c);
     // FC6: an older result line whose thing changed later has no Undo.
     let ids: Vec<String> = msgs.iter().flat_map(|m| &m.proposals).filter_map(|p| p.undo_id.clone()).collect();
@@ -290,13 +319,20 @@ fn state_of(key: &str) -> Value {
         }
     }
     let mut all = past;
-    all.extend(msgs.iter().filter_map(|m| serde_json::to_value(m).ok()));
+    all.extend(msgs.iter().filter_map(|m| {
+        let mut v = serde_json::to_value(m).ok()?;
+        // E15: "Stopped. Sending your 2 queued messages now."
+        if let Some((_, n)) = sent_after_stop.iter().find(|(id, _)| *id == m.id) {
+            v["queue_sent"] = json!(n);
+        }
+        Some(v)
+    }));
     let title = title_of(&all);
     // FC4: a chat over the limit of answers at once waits for a free slot; one whose test needs a
     // device another chat uses waits for that device.
     let ahead = if busy { slot_wait(key) } else { None };
     let device = if busy { device_wait(key) } else { None };
-    json!({ "agent": agent, "chat": key, "title": title, "messages": all, "busy": busy, "running": running, "waiting": ahead.map(|n| json!({ "ahead": n })), "device_wait": device.as_ref().map(|d| &d.0), "device_ahead": device.map(|d| d.1), "signin": busy_signin(&all) })
+    json!({ "agent": agent, "chat": key, "title": title, "messages": all, "busy": busy, "running": running, "waiting": ahead.map(|n| json!({ "ahead": n })), "device_wait": device.as_ref().map(|d| &d.0), "device_ahead": device.map(|d| d.1), "signin": busy_signin(&all), "queued": queued, "restored": restored })
 }
 
 /// The chat that holds card `id`, as the page shows it (after a click on that card).
@@ -329,21 +365,21 @@ pub fn chats(agent: &str) -> Vec<Value> {
     let agent = crate::agents::get_or_default(agent);
     let kept = fastpilot_memory::history::History::from_env().chats();
     let mut out: Vec<Value> = Vec::new();
-    let live: Vec<(String, String, bool, u64)> = {
+    let live: Vec<(String, String, bool, usize)> = {
         let map = CHATS.lock().unwrap_or_else(|p| p.into_inner());
         map.iter()
             .filter(|(_, c)| c.agent_id() == agent.id && !c.removed && (!c.msgs.is_empty() || !c.past.is_empty()))
             .map(|(k, c)| {
                 let mut all = c.past.clone();
                 all.extend(c.msgs.iter().filter_map(|m| serde_json::to_value(m).ok()));
-                (k.clone(), title_of(&all), c.busy, 0)
+                (k.clone(), title_of(&all), c.busy, c.queue.iter().filter(|q| !q.removed).count())
             })
             .collect()
     };
     let order = |id: &str| agent.conversations.iter().position(|c| c == id).unwrap_or(usize::MAX);
-    for (id, title, busy, _) in &live {
+    for (id, title, busy, queued) in &live {
         let updated = kept.iter().find(|k| &k.id == id).map_or(u64::MAX, |k| k.updated_ms);
-        out.push(json!({ "id": id, "title": title, "updated_ms": updated, "busy": busy, "waiting": if *busy { wait_ahead(id) } else { None }, "order": order(id) }));
+        out.push(json!({ "id": id, "title": title, "updated_ms": updated, "busy": busy, "waiting": if *busy { wait_ahead(id) } else { None }, "queued": queued, "order": order(id) }));
     }
     for k in kept.iter().filter(|k| agent.conversations.contains(&k.id) && !live.iter().any(|l| l.0 == k.id)) {
         out.push(json!({ "id": k.id, "title": k.title, "updated_ms": k.updated_ms, "busy": false, "waiting": null, "order": order(&k.id) }));
@@ -553,9 +589,11 @@ pub fn stop(agent: &str, chat: &str) -> Res<String> {
 
 /// FC-STOP: stop every answering chat of `agent`; how many were stopped.
 pub fn stop_agent(agent: &str) -> usize {
-    let map = CHATS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut map = CHATS.lock().unwrap_or_else(|p| p.into_inner());
     let mut n = 0;
-    for c in map.values().filter(|c| c.busy && c.agent_id() == agent) {
+    for c in map.values_mut().filter(|c| c.busy && c.agent_id() == agent) {
+        // E15: Stop all starts nothing new: queued follow-ups go back to the box.
+        c.hold_queue = true;
         if let Some(s) = &c.stop {
             s.notify_one();
             n += 1;
@@ -633,24 +671,63 @@ pub fn send(agent: &str, chat: Option<&str>, text: &str) -> Res<String> {
         },
     };
     LATEST.lock().unwrap_or_else(|p| p.into_inner()).insert(agent.clone(), key.clone());
-    let stop = std::sync::Arc::new(tokio::sync::Notify::new());
-    let (bot, resume) = {
+    // E15: while an answer works the message waits its turn (no "still answering"); it is sent with
+    // the other queued ones as the next turn when the answer ends.
+    let (start, changed) = {
         let mut c = chat_of(&key);
+        let changed = c.restored.take().is_some();
         if c.busy {
-            return Err("The bot is still answering the last message.".into());
+            if c.queue.iter().filter(|q| !q.removed).count() >= MAX_QUEUED {
+                return Err(QUEUE_FULL.into());
+            }
+            c.next += 1;
+            let id = format!("q{}", c.next);
+            c.queue.push(Queued { id, text: text.to_owned(), removed: false });
+            (None, true)
+        } else {
+            let mut texts: Vec<String> = c.queue.drain(..).filter(|q| !q.removed).map(|q| q.text).collect();
+            texts.push(text.to_owned());
+            (Some(begin(&mut c, &texts)), changed)
         }
-        c.busy = true;
-        c.stop = Some(stop.clone());
-        c.next += 2;
-        let (u, b) = (c.next - 1, c.next);
-        c.msgs.push(Msg { id: u, role: "user", text: text.to_owned(), tools: vec![], proposals: vec![], error: None, page_attempts: vec![], verdict: None, bug: None, jira_reads: vec![], done: true, stopped: false, outside: false, needs: vec![] });
-        c.msgs.push(Msg { id: b, role: "bot", text: String::new(), tools: vec![], proposals: vec![], error: None, page_attempts: vec![], verdict: None, bug: None, jira_reads: vec![], done: false, stopped: false, outside: false, needs: vec![] });
-        (b, c.session.clone())
     };
-    let text = text.to_owned();
-    let chat = key.clone();
+    if changed {
+        keep(&key);
+    }
+    if let Some(t) = start {
+        spawn_turn(agent, key.clone(), t);
+    }
+    Ok(key)
+}
+
+/// E15: a turn about to start: its bot message, the session it resumes, its Stop and its text.
+struct Start {
+    bot: u64,
+    resume: Option<String>,
+    stop: std::sync::Arc<tokio::sync::Notify>,
+    text: String,
+}
+
+/// The person's messages (each its own bubble) and the bot's answer to them, now working. Several
+/// queued messages are one turn: the bot gets them in order, joined with blank lines.
+fn begin(c: &mut Chat, texts: &[String]) -> Start {
+    let stop = std::sync::Arc::new(tokio::sync::Notify::new());
+    c.busy = true;
+    c.stop = Some(stop.clone());
+    for t in texts {
+        c.next += 1;
+        let u = c.next;
+        c.msgs.push(Msg { id: u, role: "user", text: t.clone(), tools: vec![], proposals: vec![], error: None, page_attempts: vec![], verdict: None, bug: None, jira_reads: vec![], done: true, stopped: false, outside: false, needs: vec![] });
+    }
+    c.next += 1;
+    let b = c.next;
+    c.msgs.push(Msg { id: b, role: "bot", text: String::new(), tools: vec![], proposals: vec![], error: None, page_attempts: vec![], verdict: None, bug: None, jira_reads: vec![], done: false, stopped: false, outside: false, needs: vec![] });
+    Start { bot: b, resume: c.session.clone(), stop, text: texts.join("\n\n") }
+}
+
+/// The answer, in the background; when it ends, what was queued meanwhile is the next turn.
+fn spawn_turn(agent: String, key: String, start: Start) {
+    let Start { bot, resume, stop, text } = start;
     tokio::spawn(async move {
-        let key = chat;
         let work = async {
             // FC5: an address or "test my Android app" in the person's own message: fastpilot adds
             // the app itself (or asks which one); some messages need no bot at all. Stop ends it too.
@@ -688,18 +765,82 @@ pub fn send(agent: &str, chat: Option<&str>, text: &str) -> Res<String> {
             (reads, error, Some(slot))
         };
         // FC4: Stop drops the answer: its `claude` (kill on drop) and so the tests it started end.
-        let (reads, error, stopped, _slot) = tokio::select! {
+        let (reads, error, stopped, slot) = tokio::select! {
             (reads, error, slot) = work => (reads, error, false, slot),
             () = stop.notified() => (Vec::new(), None, true, None),
         };
+        let failed = error.is_some();
         finish(&key, &text, bot, reads, error, stopped);
+        // The next turn waits for a slot like any other: this one's slot is free first.
+        drop(slot);
+        next_turn(agent, &key, bot, failed, stopped);
     });
-    Ok(key)
+}
+
+/// E15: after an answer (or its Stop), the queued follow-ups go to the bot as one turn. After an
+/// answer that ended in an error (Claude not signed in, no connection) or Stop all, they go back to
+/// the message box instead: sending them would fail again, or start what the person stopped.
+fn next_turn(agent: String, key: &str, bot: u64, failed: bool, stopped: bool) {
+    let start = {
+        let mut map = CHATS.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(c) = map.get_mut(key) else { return };
+        // A message sent in the gap started another turn: that one sends the queue when it ends.
+        if c.stop.is_some() {
+            return;
+        }
+        let texts: Vec<String> = c.queue.iter().filter(|q| !q.removed).map(|q| q.text.clone()).collect();
+        let hold = std::mem::take(&mut c.hold_queue);
+        c.queue.clear();
+        if texts.is_empty() {
+            // All of them were removed in the meantime: nothing follows.
+            c.busy = false;
+            None
+        } else if c.removed {
+            c.busy = false;
+            None
+        } else if failed || hold {
+            c.busy = false;
+            c.restored = Some(json!({ "id": format!("r{}", change::now_ms()), "text": texts.join("\n\n"), "why": if failed { "error" } else { "stopped" } }));
+            Some(None)
+        } else {
+            if stopped {
+                c.sent_after_stop.push((bot, texts.len()));
+            }
+            Some(Some(begin(c, &texts)))
+        }
+    };
+    match start {
+        None => {}
+        Some(None) => keep(key),
+        Some(Some(t)) => spawn_turn(agent, key.to_owned(), t),
+    }
+}
+
+/// E15: Remove a queued follow-up (`back`: Undo, while the answer still works).
+pub fn unqueue(agent: &str, chat: &str, id: &str, back: bool) -> Res<String> {
+    let key = open(&crate::agents::get_or_default(agent).id, chat).ok_or("This chat is not there any more.")?;
+    {
+        let mut c = chat_of(&key);
+        let live = c.queue.iter().filter(|q| !q.removed).count();
+        let Some(q) = c.queue.iter_mut().find(|q| q.id == id) else {
+            return Err(if back { "The answer has ended, so the removed message is gone. Type it again to send it." } else { "Already sent. To change course, stop the answer and send a new message." }.into());
+        };
+        if back && !q.removed {
+            return Ok("It is still queued.".into());
+        }
+        if back && live >= MAX_QUEUED {
+            return Err(QUEUE_FULL.into());
+        }
+        q.removed = !back;
+    }
+    keep(&key);
+    Ok(if back { "Put back in the queue.".into() } else { "Removed a queued message.".into() })
 }
 
 /// After an answer (or its Stop): the bot's cards are read, what the user asked for is done (never
 /// after a Stop: nothing half-made), and the chat is kept in History.
 fn finish(key: &str, text: &str, bot: u64, reads: Vec<Value>, error: Option<String>, stopped: bool) {
+    let failed = error.is_some() && !stopped;
     let jira = fastpilot_core::jira::connected_settings();
     // The chat's own app, for its password cards (read before the chat lock: `chat_app` takes it),
     // and the names it has a saved password for (names only, never a value: Security #224 L9).
@@ -942,9 +1083,14 @@ fn finish(key: &str, text: &str, bot: u64, reads: Vec<Value>, error: Option<Stri
         }
     }
     let mut c = chat_of(key);
-    c.busy = false;
     c.stop = None;
+    // E15: a queued follow-up is the next turn: the chat stays working, with no gap in between.
+    let follows = !c.removed && !failed && !c.hold_queue && c.queue.iter().any(|q| !q.removed);
+    if !follows {
+        c.busy = false;
+    }
     if c.removed {
+        c.busy = false;
         // FC4: removed while answering: kept only in Recently removed (as it was when removed).
         drop(c);
         CHATS.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
@@ -958,10 +1104,14 @@ fn finish(key: &str, text: &str, bot: u64, reads: Vec<Value>, error: Option<Stri
 fn keep(key: &str) {
     let c = chat_of(key);
     let mut all = c.past.clone();
-    all.extend(c.msgs.iter().filter_map(|m| serde_json::to_value(m).ok()));
+    // E15: kept while an answer works too (its queue): an answer not done yet is not kept.
+    all.extend(c.msgs.iter().filter(|m| m.done).filter_map(|m| serde_json::to_value(m).ok()));
     let session = c.session.clone();
+    // E15: follow-ups not sent yet come back in the box after a restart.
+    let mut unsent: Vec<String> = c.queue.iter().filter(|q| !q.removed).map(|q| q.text.clone()).collect();
+    unsent.extend(c.restored.as_ref().and_then(|r| r["text"].as_str()).map(str::to_owned));
     drop(c);
-    if let Err(e) = fastpilot_memory::history::History::from_env().save_chat_with(key, &Value::Array(all), session.as_deref()) {
+    if let Err(e) = fastpilot_memory::history::History::from_env().save_chat_unsent(key, &Value::Array(all), session.as_deref(), &unsent) {
         tracing::warn!(error = %e, "the conversation is not saved in History");
     }
     fastpilot_core::config::keep_out_of_git();

@@ -944,3 +944,16 @@ body:not(.on-chat) .body{max-width:956px;width:100%;margin:0 auto;padding-top:8p
 .report-card .dl-list{position:absolute;z-index:10;top:100%;left:0;margin-top:4px;min-width:280px;background:#fff;border:1px solid var(--line);border-radius:10px;padding:6px;display:flex;flex-direction:column}
 .report-card .dl-list a{display:flex;flex-direction:column;padding:8px 10px;border-radius:8px;color:var(--ink);text-decoration:none}
 .report-card .dl-list a small{color:var(--muted)}.report-card .dl-list a:hover,.report-card .dl-list a:focus{background:var(--soft)}
+/* E15: queued follow-ups, Stop + Send while it works, hint lines */
+.qm{max-width:560px;display:flex;flex-direction:column;align-items:flex-end;gap:5px}
+.qb{background:#fff;border:1.5px dashed #737c8a;color:var(--ink);padding:10px 16px;border-radius:18px;overflow-wrap:anywhere;white-space:pre-wrap}
+.ql{display:flex;align-items:center;gap:8px;font-size:12.5px;color:#566070;padding-right:6px}
+.ql .rm{font-weight:600;font-size:12.5px;color:var(--ink);text-decoration:underline;text-underline-offset:2px;padding:3px 4px;margin:-3px 0;border-radius:5px;background:none;border:0;cursor:pointer}
+.ql .rm:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.resl{align-self:flex-start;max-width:640px;width:100%}
+.res .rundo{margin-left:auto}
+.box .btnrow{display:flex;gap:8px;flex:none;align-items:flex-end}
+.send.full{background:#8b93a1}
+.hint{display:flex;align-items:center;justify-content:center;gap:8px;margin:8px auto 0;padding:5px 12px;border-radius:10px;background:#fff6e0;border:1px solid #e8c978;color:#5a4300;font-size:13px;width:max-content;max-width:100%}
+.hint.info{background:#e4ebfb;border-color:#b9c9f3;color:#1d3f99;margin:0 auto 8px}
+@media (max-width:600px){.box .btnrow .send{width:36px;height:36px;margin:4px}}

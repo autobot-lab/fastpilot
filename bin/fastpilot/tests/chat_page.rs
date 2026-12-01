@@ -502,6 +502,8 @@ async fn a_new_agent_shows_all_nine_tabs_and_sets_its_model_before_any_test() {
     eval(&client, &format!("location.hash = '#/agents/{id}/chat', location.reload(), 'ok'")).await;
     see(&client, "What should I test?").await;
     let tabs = || eval(&client, "[...document.querySelectorAll('.tabs2 a')].map((a) => a.textContent).join('|')");
+    // The header comes with the agents list, which can arrive after the chat (a few hundred ms).
+    until(&client, "[...document.querySelectorAll('.tabs2 a')].map((a) => a.textContent).join('|')", NINE_TABS, 5).await;
     assert_eq!(tabs().await.trim_matches('"'), NINE_TABS, "a new agent, no saved test: all nine tabs");
 
     // Model works before any test: pick a Replay model; it is saved for this agent.
@@ -582,6 +584,69 @@ async fn every_page_has_one_look_and_no_more_options() {
     eval(&client, "location.hash = '#/history', 'ok'").await;
     see(&client, "Recently removed").await;
     assert_eq!(txt(eval(&client, "[...document.querySelectorAll('.hist-tab')].map((t) => t.firstChild.textContent).join(' · ')").await), "Runs · Chats · Recently removed");
+    let _ = call(&client, "session", json!({ "action": "stop", "id": "viewer" })).await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Poll `js` (a string expression) until it gives `want`, up to `secs` seconds.
+async fn until(client: &Client, js: &str, want: &str, secs: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let got = eval(client, js).await.trim_matches('"').to_owned();
+        if got == want {
+            return;
+        }
+        assert!(std::time::Instant::now() < end, "{js}: {got} (want {want})");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// E15 (v0.7.6, user-reported): while an answer works the box stays open with Stop and Send. Enter
+/// and Send queue the message (a dashed bubble "Queued · sends when this answer ends" with Remove),
+/// the box is cleared and keeps focus, the sidebar says "Working · n queued", Remove has Undo, the
+/// queued messages become normal bubbles when the answer ends, and Stop still stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_queues_the_next_message_while_it_works() {
+    if !chrome_available() {
+        return eprintln!("skipping: no Chrome");
+    }
+    let home = std::env::temp_dir().join(format!("fp-chat-e15-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let (_ui, client) = open_ui(&home, &home.join("shop"), &[("FAKE_CHAT_DELAY_MS", "6000")]).await;
+    eval(&client, "location.hash = '#/agents/default/chat', 'ok'").await;
+    see(&client, "What should I test?").await;
+    say(&client, "first question").await;
+    // Working: both Stop and Send, the box still open.
+    until(&client, "String(!document.getElementById('chat-stop').hidden && !!document.getElementById('chat-send'))", "true", 10).await;
+    assert_eq!(eval(&client, "document.getElementById('chat-input').placeholder").await.trim_matches('"'), "Add a message. It sends when this answer ends.");
+    // Enter queues (before E15 it did nothing while the bot answered).
+    let (ok, out) = call(&client, "run_flow", json!({ "flow": "- inputText: { into: { role: textfield }, text: \"the iPhone is connected\" }\n", "session": "viewer" })).await;
+    assert!(ok, "{out}");
+    eval(&client, "document.getElementById('chat-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })), 'ok'").await;
+    see(&client, "Queued · sends when this answer ends").await;
+    let after = eval(&client, "[document.getElementById('chat-input').value, document.activeElement && document.activeElement.id].join('|')").await;
+    assert_eq!(after.trim_matches('"'), "|chat-input", "the box is cleared and keeps focus");
+    // Send queues too; each queued message is its own dashed bubble, in order.
+    let (ok, out) = call(&client, "run_flow", json!({ "flow": "- inputText: { into: { role: textfield }, text: \"and check the refund\" }\n", "session": "viewer" })).await;
+    assert!(ok, "{out}");
+    eval(&client, "document.getElementById('chat-send').click(), 'ok'").await;
+    until(&client, "[...document.querySelectorAll('.qm .qb')].map((b) => b.textContent).join(';')", "the iPhone is connected;and check the refund", 5).await;
+    assert!(eval(&client, "getComputedStyle(document.querySelector('.qb')).borderTopStyle").await.contains("dashed"));
+    until(&client, "[...document.querySelectorAll('.side .crow small.wait')].map((s) => s.textContent).join(';')", "Working · 2 queued", 8).await;
+    // Remove, then Undo while the answer still works.
+    eval(&client, "document.querySelector('.qm .rm').click(), 'ok'").await;
+    see(&client, "Removed a queued message.").await;
+    until(&client, "String(document.querySelectorAll('.qm').length)", "1", 5).await;
+    eval(&client, "[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Undo').click(), 'ok'").await;
+    until(&client, "[...document.querySelectorAll('.qm .qb')].map((b) => b.textContent).join(';')", "the iPhone is connected;and check the refund", 5).await;
+    // The answer ends: the queued ones are normal bubbles and the next answer works on them.
+    until(&client, "String(document.querySelectorAll('.qm').length)", "0", 20).await;
+    let me = eval(&client, "[...document.querySelectorAll('.msg.me .me-b')].map((b) => b.textContent).join(';')").await;
+    assert_eq!(me.trim_matches('"'), "first question;the iPhone is connected;and check the refund");
+    // Stop still stops the answer.
+    until(&client, "String(!document.getElementById('chat-stop').hidden)", "true", 5).await;
+    eval(&client, "document.getElementById('chat-stop').click(), 'ok'").await;
+    see(&client, "Stopped by you").await;
     let _ = call(&client, "session", json!({ "action": "stop", "id": "viewer" })).await;
     let _ = std::fs::remove_dir_all(&home);
 }

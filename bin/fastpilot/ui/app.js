@@ -1179,6 +1179,7 @@ async function chatSend(text) {
     const box = document.getElementById("chat-input");
     if (box) { box.value = ""; growBox(box); }
     chatDraft.text = "";
+    queueGone = null;
     clearToast();
     chatFresh = false;
     chatData = r;
@@ -1204,6 +1205,22 @@ async function chatStop() {
     chatData = r.chat;
   } catch (e) { toast(e.message); }
   loadChat();
+}
+
+// E15: Remove a queued message (`back`: its Undo). Focus goes to the next Remove, else the box.
+let queueGone = null; // { key, id }: the queued message this page removed last
+async function chatUnqueue(id, back) {
+  const order = ((chatData && chatData.queued) || []).filter((q) => !q.removed).map((q) => q.id);
+  try {
+    const r = await api("/api/chat", { agent: chatAgent, chat: chatId, action: back ? "requeue" : "unqueue", id });
+    chatData = r.chat;
+    queueGone = back ? null : { key: draftKey(), id };
+  } catch (e) { toast(e.message); await loadChat(); }
+  chatSig = "";
+  renderChat();
+  const next = back ? id : order[order.indexOf(id) + 1];
+  const to = next && document.querySelector(`.qm[data-qid="${next}"] .rm`);
+  (to || document.getElementById("chat-input"))?.focus();
 }
 
 // Why a card's last click was refused, shown in that card until it works (FastTest M3: a refused
@@ -1958,13 +1975,36 @@ function chatMsg(m, last) {
     m.text && (m.proposals || []).some((p) => p.setting && p.setting.level === "loosen")
       ? h("details", { class: "bot-said" }, h("summary", {}, "What the bot said"), h("div", { class: "md" }, markdown(m.text)))
       : m.text ? botText(m.text) : null,
-    m.stopped ? h("div", { class: "res mu", role: "status" }, h("span", { class: "rk", "aria-hidden": "true" }, icon("stop", "sm")), h("span", { class: "rt" }, "Stopped by you")) : null,
+    m.stopped ? h("div", { class: "res mu", role: "status" }, h("span", { class: "rk", "aria-hidden": "true" }, icon("stop", "sm")), h("span", { class: "rt" }, m.queue_sent ? `Stopped. Sending your ${m.queue_sent === 1 ? "queued message" : m.queue_sent + " queued messages"} now.` : "Stopped by you")) : null,
     signin ? signInCard(lastUserText()) : m.error ? h("div", { class: "res bd", role: "alert" }, h("span", { class: "rk", "aria-hidden": "true" }, icon("close", "sm")), h("span", { class: "rt" }, errLine(m.error))) : null,
     m.verdict ? verdictCard(m.verdict) : null,
     m.bug ? bugCard(m.bug) : null,
     (m.proposals || []).map(proposalCard),
     m.page_attempts && m.page_attempts.length ? pageAttempts(m.page_attempts) : null);
 }
+
+// E15: a message sent while the answer works: dashed, "Queued · sends when this answer ends", Remove.
+// A removed one is a muted line with Undo while the answer still works (FC6, no confirmation).
+function queuedMsg(q) {
+  if (q.removed) {
+    return h("li", { class: "msg bot resl" }, h("div", { class: "res mu", role: "status" },
+      h("span", { class: "rt" }, "Removed a queued message."),
+      h("button", { type: "button", class: "btn sm rundo", onclick: () => chatUnqueue(q.id, true) }, "Undo")));
+  }
+  return h("li", { class: "msg me" }, h("div", { class: "qm", "data-qid": q.id },
+    h("div", { class: "qb" }, q.text),
+    h("div", { class: "ql" }, h("span", {}, "Queued · sends when this answer ends"),
+      h("button", { type: "button", class: "rm", "aria-label": `Remove queued message: ${q.text.slice(0, 40)}`, onclick: () => chatUnqueue(q.id, false) }, "Remove"))));
+}
+
+const queuedLive = () => ((chatData && chatData.queued) || []).filter((q) => !q.removed).length;
+
+const RESTORED = {
+  restart: "fastpilot restarted before these were sent. They are back in the box. Press Send to send them.",
+  error: "The answer stopped with an error. Your queued messages are back in the box.",
+  stopped: "Stopped. Your queued messages are back in the box.",
+};
+const restoredDone = new Set();
 
 const lastUserText = () => (((chatData && chatData.messages) || []).filter((m) => m.role === "user").pop() || {}).text || null;
 
@@ -1974,18 +2014,35 @@ function growBox(box) {
   box.style.height = Math.min(box.scrollHeight, 200) + "px";
 }
 
-// While it works, Send is Stop; with nothing typed, Send is grey.
+// E15: while it works, Stop and Send are both there: Send queues the message for after this answer.
+// With nothing typed Send is grey; with 5 queued it is greyed (still focusable) with a hint line.
 function sendState() {
-  const send = document.getElementById("chat-send"), box = document.getElementById("chat-input");
+  const send = document.getElementById("chat-send"), stop = document.getElementById("chat-stop"), box = document.getElementById("chat-input");
   if (!send) return;
-  const busy = !!(chatData && chatData.busy);
-  if (send.classList.contains("stop") !== busy || !send.firstChild) {
-    send.classList.toggle("stop", busy);
-    send.setAttribute("aria-label", busy ? "Stop" : "Send");
-    send.title = busy ? "Stop" : "Send";
-    send.replaceChildren(busy ? h("span", { class: "sq", "aria-hidden": "true" }) : icon("up", "sm"));
+  const busy = !!(chatData && chatData.busy), typed = !!(box && box.value.trim()), full = busy && queuedLive() >= 5;
+  if (stop) {
+    stop.hidden = !busy;
+    const tip = queuedLive() ? "Stop this answer. Your queued messages are sent next." : "Stop this answer";
+    stop.title = tip;
   }
-  send.disabled = !busy && !(box && box.value.trim());
+  send.setAttribute("aria-label", busy ? "Send, goes next after this answer" : "Send");
+  send.title = busy ? "Send after this answer" : "Send";
+  send.disabled = !typed;
+  send.classList.toggle("full", full);
+  send.setAttribute("aria-disabled", full || !typed ? "true" : "false");
+  if (box) box.placeholder = busy ? "Add a message. It sends when this answer ends." : "Ask fastpilot…";
+  const hint = document.getElementById("chat-hint");
+  if (hint) hint.hidden = !(full && typed);
+}
+
+// E15: Enter or Send: queued while it works, unless 5 are waiting (the hint line says why).
+function chatSubmit(text) {
+  if (chatData && chatData.busy && queuedLive() >= 5) {
+    const hint = document.getElementById("chat-hint");
+    if (hint) hint.hidden = false;
+    return;
+  }
+  chatSend(text);
 }
 
 // FC-STOP: "Stopped 2 chats in …" after Stop all, shown under the open chat until another opens.
@@ -2019,12 +2076,16 @@ function renderChat() {
     // A box taken away by a redraw also blurs: only a box still on the page was left on purpose.
     input.addEventListener("blur", () => { setTimeout(() => { if (input.isConnected && chatDraft.key === draftKey()) chatDraft.focused = false; }); });
     if (kept && chatDraft.focused) queueMicrotask(() => { if (input.isConnected) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); } });
-    // Enter sends, Shift+Enter is a new line.
-    input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!(chatData && chatData.busy)) chatSend(input.value); } });
-    const send = h("button", { id: "chat-send", type: "button", class: "send", "aria-label": "Send", title: "Send", onclick: () => { if (chatData && chatData.busy) chatStop(); else chatSend(input.value); } }, icon("up", "sm"));
+    // Enter sends (E15: also while it works: queued), Shift+Enter is a new line, Esc never stops.
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); chatSubmit(input.value); } });
+    const stop = h("button", { id: "chat-stop", type: "button", class: "send stop", "aria-label": "Stop this answer", title: "Stop this answer", hidden: true, onclick: () => { chatStop(); input.focus(); } }, h("span", { class: "sq", "aria-hidden": "true" }));
+    const send = h("button", { id: "chat-send", type: "button", class: "send", "aria-label": "Send", title: "Send", onclick: () => { chatSubmit(input.value); input.focus(); } }, icon("up", "sm"));
     root = h("div", { id: "chat-root", class: "chat", "data-key": draftKey() },
       h("div", { class: "chat-scroll", id: "chat-scroll" }, h("ul", { id: "chat-log", class: "log col", role: "log", "aria-live": "polite", "aria-label": "Conversation" })),
-      h("div", { class: "dock col" }, h("div", { class: "box" }, input, send),
+      h("div", { class: "dock col" },
+        h("p", { class: "hint info", id: "chat-restored", role: "status", hidden: true }),
+        h("div", { class: "box" }, input, h("div", { class: "btnrow" }, stop, send)),
+        h("p", { class: "hint", id: "chat-hint", role: "status", hidden: true }, "Wait for the answer, or remove a queued message."),
         h("p", { class: "rule" }, "Passwords are never typed here.")));
     if (chatHost) chatHost.replaceChildren(root); else $body().replaceChildren(root);
     queueMicrotask(() => growBox(input));
@@ -2033,6 +2094,16 @@ function renderChat() {
   }
   const box = document.getElementById("chat-input");
   if (chatPrefill && box) { box.value = chatPrefill; chatPrefill = null; box.focus(); growBox(box); }
+  // E15: queued messages that were not sent come back in the box once, never sent by themselves.
+  const back = chatData && chatData.restored, line = document.getElementById("chat-restored");
+  if (back && box && !restoredDone.has(back.id)) {
+    restoredDone.add(back.id);
+    box.value = box.value.trim() ? box.value.trimEnd() + "\n\n" + back.text : back.text;
+    chatDraft = { key: draftKey(), text: box.value, focused: true };
+    growBox(box);
+    box.focus();
+  }
+  if (line) { line.hidden = !back; line.textContent = back ? (RESTORED[back.why] || RESTORED.restart) : ""; }
   sendState();
   const log = document.getElementById("chat-log");
   const scroll = document.getElementById("chat-scroll");
@@ -2040,7 +2111,9 @@ function renderChat() {
   // E2: the demo agent's welcome comes with the sidebar's data (it can arrive after the chat).
   const demo = window.Shell && chatAgent !== "new" ? (Shell.agentData(chatAgent) || {}).demo : null;
   if (!msgs.length && window.Shell && !Shell.data()) Shell.refresh().then(() => { chatSig = ""; renderChat(); });
-  const sig = JSON.stringify(msgs) + (chatData && chatData.error) + JSON.stringify([chatData && chatData.waiting, chatData && chatData.device_wait, chatData && chatData.signin, demo]);
+  const queued = (chatData && chatData.queued) || [];
+  const gone = queueGone && queueGone.key === draftKey() && !queued.some((q) => q.id === queueGone.id) ? queueGone : null;
+  const sig = JSON.stringify(msgs) + (chatData && chatData.error) + JSON.stringify([chatData && chatData.waiting, chatData && chatData.device_wait, chatData && chatData.signin, demo, queued, gone]);
   if (sig === chatSig) return;
   chatSig = sig;
   const atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 40;
@@ -2053,7 +2126,9 @@ function renderChat() {
     // FC4 empty state: a greeting and the box. No suggestions.
     log.replaceChildren(h("li", { class: "hero2" }, h("h2", {}, chatAgent === "new" ? "What should this agent test?" : "What should I test?"), h("p", { class: "sub" }, HINT.empty)));
   } else {
-    log.replaceChildren(...msgs.map((m, i) => chatMsg(m, i === msgs.length - 1)));
+    log.replaceChildren(...msgs.map((m, i) => chatMsg(m, i === msgs.length - 1)), ...queued.map(queuedMsg));
+    // After the answer ended, the removed one's line stays without Undo.
+    if (gone) log.append(h("li", { class: "msg bot resl" }, h("div", { class: "res mu", role: "status" }, h("span", { class: "rt" }, "Removed a queued message."))));
   }
   if (chatNotice && chatNotice.key === draftKey()) {
     log.append(h("li", { class: "msg bot" }, h("div", { class: "res", role: "status" }, h("span", { class: "rk", "aria-hidden": "true" }, icon("stop", "sm")), h("span", { class: "rt" }, chatNotice.message)),

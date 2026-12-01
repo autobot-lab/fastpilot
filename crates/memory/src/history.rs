@@ -330,6 +330,12 @@ impl History {
     /// v0.7.1 FC4: [`Self::save_chat`] plus the Claude Code session it continues, so an older chat
     /// opened again from the sidebar goes on where it stopped.
     pub fn save_chat_with(&self, id: &str, messages: &Value, session: Option<&str>) -> std::io::Result<()> {
+        self.save_chat_unsent(id, messages, session, &[])
+    }
+
+    /// E15: [`Self::save_chat_with`] plus the follow-ups the person wrote that were not sent yet
+    /// (`unsent`), so they come back in the message box after a restart (never sent by themselves).
+    pub fn save_chat_unsent(&self, id: &str, messages: &Value, session: Option<&str>, unsent: &[String]) -> std::io::Result<()> {
         if !safe_id(id) {
             return Err(std::io::Error::other(format!("bad history id {id}")));
         }
@@ -345,6 +351,9 @@ impl History {
         let mut doc = serde_json::json!({ "id": id, "title": title, "updated_ms": now_ms(), "messages": messages });
         if let Some(s) = session {
             doc["session"] = serde_json::json!(s);
+        }
+        if !unsent.is_empty() {
+            doc["unsent"] = serde_json::json!(unsent);
         }
         write_private(&self.chat_path(id), &doc.to_string())?;
         self.prune(now_ms());
