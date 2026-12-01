@@ -916,7 +916,8 @@ async fn chat_send(axum::Json(body): axum::Json<Value>) -> Response {
         (agent, None)
     };
     let to = if body["new"] == true || made.is_some() { None } else { chat };
-    match crate::chat::send(&agent, to, text) {
+    // `typed`: the page sends what its message box held (not Try again, a card or a button).
+    match crate::chat::send(&agent, to, text, body["typed"] == true) {
         Ok(key) => {
             let mut v = crate::chat::chat_state(&key);
             if let Some(d) = made {

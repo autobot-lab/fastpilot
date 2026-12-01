@@ -37,8 +37,11 @@ def emit(obj):
     print(json.dumps(obj), flush=True)
 
 emit({"type": "system", "subtype": "init", "session_id": session})
-if os.environ.get("FAKE_CHAT_NOLOGIN") == "1":
-    # What Claude Code says when nobody is logged in: as the answer and as the result.
+if os.environ.get("FAKE_CHAT_NOLOGIN") == "1" or prompt.rstrip().endswith("FAKE_NOT_LOGGED_IN"):
+    # What Claude Code says when nobody is logged in: as the answer and as the result. With the
+    # marker it comes after FAKE_CHAT_ERROR_DELAY_MS (time to queue follow-ups).
+    if not os.environ.get("FAKE_CHAT_NOLOGIN"):
+        time.sleep(int(os.environ.get("FAKE_CHAT_ERROR_DELAY_MS", "0")) / 1000)
     emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "Not logged in · Please run /login"}]}})
     emit({"type": "result", "subtype": "success", "is_error": True, "session_id": session, "result": "Not logged in · Please run /login"})
     sys.exit(1)

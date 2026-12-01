@@ -681,8 +681,10 @@ fn thousands(n: usize) -> String {
 }
 
 /// The user's message to an agent: answered in the background; the page polls [`state`]. `chat`:
-/// the chat it goes to (`None`: the agent's latest chat, or a new one). Returns the chat's id.
-pub fn send(agent: &str, chat: Option<&str>, text: &str) -> Res<String> {
+/// the chat it goes to (`None`: the agent's latest chat, or a new one). `typed`: the text is what
+/// the message box held, so it replaces queued messages that were put back in the box; any other
+/// send (Try again, a card, a button) leaves them there. Returns the chat's id.
+pub fn send(agent: &str, chat: Option<&str>, text: &str, typed: bool) -> Res<String> {
     let agent = crate::agents::get_or_default(agent).id;
     let text = text.replace("\r\n", "\n");
     let text = text.trim();
@@ -710,7 +712,7 @@ pub fn send(agent: &str, chat: Option<&str>, text: &str) -> Res<String> {
     // the other queued ones as the next turn when the answer ends.
     let (start, changed) = {
         let mut c = chat_of(&key);
-        let changed = c.restored.take().is_some();
+        let changed = typed && c.restored.take().is_some();
         if c.busy {
             if c.queue.iter().filter(|q| !q.removed).count() >= MAX_QUEUED {
                 return Err(QUEUE_FULL.into());
@@ -3381,7 +3383,7 @@ pub fn iphone_ready(id: &str, line: &str) -> Res<bool> {
         p.note = Some(line.to_owned());
     });
     let Some(original) = original else { return Ok(false) };
-    Ok(send(&agent, Some(&key), &original).is_ok())
+    Ok(send(&agent, Some(&key), &original, false).is_ok())
 }
 
 /// E17: the "Set up this iPhone" card for phone `udid` (its lines come live from `/api/ios/setup`,
@@ -4580,7 +4582,7 @@ pub fn run_saved(id: &str) -> Res<String> {
         schedule::start_now(sid)?;
         return Ok("Running now: watch it in Live. The result shows on the Schedules page.".into());
     }
-    send(&agent, Some(&key), &format!("Run the saved test \"{}\" and report.", saved["title"].as_str().unwrap_or("")))?;
+    send(&agent, Some(&key), &format!("Run the saved test \"{}\" and report.", saved["title"].as_str().unwrap_or("")), false)?;
     Ok("Asked the bot to run it: watch it in Live.".into())
 }
 

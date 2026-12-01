@@ -2605,7 +2605,7 @@ fn chat_queues_messages_sent_while_it_answers_and_sends_them_as_the_next_turn() 
     assert_eq!(claude_calls(&home).len(), 5, "the queue is not sent after an error");
 
     // `fastpilot ui` stops with a queue: after the restart the text is back for the box, not sent.
-    assert_eq!(post(&ui, json!({ "chat": chat, "message": "one more check" })).0, 200);
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": "one more check", "typed": true })).0, 200);
     // E16: a long one (over the old 4,000) comes back whole too.
     let left = "left behind".to_owned() + &" step".repeat(1_200);
     assert_eq!(post(&ui, json!({ "chat": chat, "message": left })).0, 200);
@@ -2617,9 +2617,49 @@ fn chat_queues_messages_sent_while_it_answers_and_sends_them_as_the_next_turn() 
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(claude_calls(&home).len(), before, "never sent by itself");
     // Sending clears it (the person sends it from the box).
-    assert_eq!(post(&ui, json!({ "chat": chat, "message": left })).0, 200);
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": left, "typed": true })).0, 200);
     let v = wait_idle(&ui);
     assert!(v["restored"].is_null(), "{v}");
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// FastTest 9614 (v0.7.6): "Try again" on the error card re-sends the failed message, and the
+/// queued messages that the error put back in the box stay there: still in the chat state, still
+/// kept in History as `unsent`, and back after a restart. Before, any send dropped them.
+#[test]
+fn try_again_resends_the_failed_message_and_keeps_the_queue_put_back_in_the_box() {
+    let home = std::env::temp_dir().join(format!("fp-chat-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".fastpilot")).expect("home");
+    let env = [("FAKE_CHAT_DELAY_MS", "0"), ("FAKE_CHAT_ERROR_DELAY_MS", "3000"), ("FAKE_CHAT_NO_RUN", "1")];
+    let ui = start_ui_with(&home, &env);
+    let post = |ui: &Ui, body: Value| request(ui.port, "POST", "/api/chat", &ui.cookie, &body.to_string(), true);
+    let failed = "check the checkout FAKE_NOT_LOGGED_IN";
+    let (st, body) = post(&ui, json!({ "message": failed, "typed": true }));
+    assert_eq!(st, 200, "{body}");
+    let chat = serde_json::from_str::<Value>(&body).expect("json")["chat"].as_str().expect("chat").to_owned();
+    for m in ["first follow-up", "second follow-up"] {
+        assert_eq!(post(&ui, json!({ "chat": chat, "message": m, "typed": true })).0, 200);
+    }
+    let v = wait_idle(&ui);
+    let back = "first follow-up\n\nsecond follow-up";
+    assert_eq!((v["signin"].as_bool(), v["restored"]["text"].as_str(), v["restored"]["why"].as_str()), (Some(true), Some(back), Some("error")), "{v}");
+    assert_eq!(claude_calls(&home).len(), 1);
+
+    // Try again: the failed message once more, not from the box.
+    assert_eq!(post(&ui, json!({ "chat": chat, "message": failed })).0, 200);
+    let v = wait_idle(&ui);
+    assert_eq!(v["restored"]["text"].as_str(), Some(back), "the queue is still in the box: {v}");
+    let calls = claude_calls(&home);
+    assert_eq!(calls.len(), 2, "re-sent once");
+    assert!(calls[1].1.ends_with(failed) && !calls[1].1.contains("follow-up"), "only the failed message: {:?}", calls[1].1);
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(home.join(format!("project-fastpilot/history/chats/{chat}.json"))).expect("History")).expect("json");
+    assert_eq!(kept["unsent"], json!([back]), "kept in History");
+    drop(ui);
+    let ui = start_ui_with(&home, &env);
+    let v: Value = serde_json::from_str(&request(ui.port, "GET", &format!("/api/chat?chat={chat}"), &ui.cookie, "", false).1).expect("json");
+    assert_eq!((v["restored"]["text"].as_str(), v["restored"]["why"].as_str()), (Some(back), Some("restart")), "{v}");
     drop(ui);
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -735,3 +735,48 @@ async fn a_long_queued_message_folds_and_stop_works_over_the_limit() {
     let _ = call(&client, "session", json!({ "action": "stop", "id": "viewer" })).await;
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// FastTest 9614 (v0.7.6): an answer that ends with "Sign in to Claude" puts the two queued messages
+/// back in the box; "Try again" re-sends the failed message once and never empties the box (before,
+/// it cleared it: the queue was lost, not sent and not saved).
+#[tokio::test(flavor = "multi_thread")]
+async fn try_again_keeps_the_box_and_the_queue_put_back_in_it() {
+    if !chrome_available() {
+        return eprintln!("skipping: no Chrome");
+    }
+    let home = std::env::temp_dir().join(format!("fp-chat-retry-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let log = home.join("claude-log").to_string_lossy().into_owned();
+    let (_ui, client) = open_ui(&home, &home.join("shop"), &[("FAKE_CHAT_ERROR_DELAY_MS", "6000"), ("FAKE_CLAUDE_LOG", log.as_str())]).await;
+    let txt = |s: String| s.trim_matches('"').to_owned();
+    let calls = || std::fs::read_dir(home.join("claude-log")).map(|d| d.count()).unwrap_or(0);
+    eval(&client, "location.hash = '#/agents/default/chat', 'ok'").await;
+    see(&client, "What should I test?").await;
+    say(&client, "check the checkout FAKE_NOT_LOGGED_IN").await;
+    until(&client, "String(!document.getElementById('chat-stop').hidden)", "true", 10).await;
+    for m in ["first follow-up", "second follow-up"] {
+        say(&client, m).await;
+        until(&client, "String(document.getElementById('chat-input').value)", "", 5).await;
+    }
+    until(&client, "String(document.querySelectorAll('.qm').length)", "2", 5).await;
+    // The answer ends with the sign-in card: the queue is back in the box.
+    until(&client, "String(!!document.querySelector('.signin'))", "true", 20).await;
+    let back = "first follow-up//second follow-up";
+    until(&client, "document.getElementById('chat-input').value.replace(/\\n/g, '/')", back, 10).await;
+    assert_eq!(calls(), 1);
+    // Try again: the failed message once more; the box keeps its text.
+    eval(&client, "[...document.querySelectorAll('.signin button')].find((b) => b.textContent === 'Try again').click(), 'ok'").await;
+    for _ in 0..50 {
+        if calls() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    until(&client, "String(document.querySelectorAll('.msg.me').length)", "2", 10).await;
+    until(&client, "String(!!(chatData && !chatData.busy))", "true", 15).await;
+    assert_eq!(calls(), 2, "re-sent once");
+    let after = txt(eval(&client, "[document.getElementById('chat-input').value.replace(/\\n/g, '/'), [...document.querySelectorAll('.msg.me .me-t')].map((b) => b.textContent).join(';'), document.getElementById('chat-restored').hidden].join('|')").await);
+    assert_eq!(after, format!("{back}|check the checkout FAKE_NOT_LOGGED_IN;check the checkout FAKE_NOT_LOGGED_IN|false"), "box kept, failed message sent again, the blue line stays");
+    let _ = call(&client, "session", json!({ "action": "stop", "id": "viewer" })).await;
+    let _ = std::fs::remove_dir_all(&home);
+}
