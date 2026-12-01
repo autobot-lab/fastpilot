@@ -163,6 +163,90 @@ pub fn with_job(c: &mut Checklist, job: &Job) {
     };
 }
 
+/// An app installed on the phone, as `devicectl device info apps` lists it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PhoneApp {
+    pub name: String,
+    pub bundle: String,
+}
+
+/// A bundle id as Apple allows it (letters, digits, `.` and `-`), 3 to 155 characters.
+pub fn valid_bundle(b: &str) -> bool {
+    (3..=155).contains(&b.len()) && b.contains('.') && b.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') && !b.starts_with('.') && !b.ends_with('.')
+}
+
+/// The apps people installed (`result.apps`), by name: not hidden ones, App Clips, Apple's own or
+/// fastpilot's helper. Only names and bundle ids are kept, and only to show them.
+pub fn parse_apps(v: &serde_json::Value) -> Vec<PhoneApp> {
+    let mut out: Vec<PhoneApp> = v["result"]["apps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["hidden"] != true && a["appClip"] != true)
+        .filter_map(|a| {
+            let bundle = a["bundleIdentifier"].as_str()?.trim().to_owned();
+            if !valid_bundle(&bundle) || bundle.starts_with("com.apple.") || bundle.starts_with("dev.fastpilot.") {
+                return None;
+            }
+            let name: String = a["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&bundle).chars().filter(|c| !c.is_control() && !matches!(*c as u32, 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff)).take(60).collect();
+            Some(PhoneApp { name, bundle })
+        })
+        .collect();
+    out.sort_by_key(|a| a.name.to_lowercase());
+    out.dedup_by(|a, b| a.bundle == b.bundle);
+    out
+}
+
+/// Words in an app's name that say which app it is ("Motmaina web-stg" → "motmaina").
+fn key_words(name: &str) -> Vec<String> {
+    const COMMON: &[&str] = &["staging", "stage", "test", "tests", "testing", "app", "apps", "web", "site", "website", "mobile", "demo", "prod", "production", "beta", "dev", "the", "and", "for", "ios", "iphone", "android", "customer", "admin", "tester", "testers", "agent", "check", "checks", "regression"];
+    name.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).filter(|w| w.chars().count() >= 4 && !COMMON.contains(&w.as_str())).collect()
+}
+
+/// The phone app whose name matches the agent's app (`Best match`), and else the word looked for,
+/// so the card can say "Motmaina isn't on this iPhone".
+pub fn best_match<'a>(apps: &'a [PhoneApp], wanted: &str) -> (Option<&'a PhoneApp>, Option<String>) {
+    let words = key_words(wanted);
+    let Some(first) = words.first() else { return (None, None) };
+    let names = |a: &PhoneApp| a.name.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).collect::<Vec<_>>();
+    let exact = apps.iter().find(|a| names(a).iter().any(|n| words.contains(n)));
+    let within = || apps.iter().find(|a| words.iter().any(|w| a.name.to_lowercase().contains(w.as_str())));
+    match exact.or_else(within) {
+        Some(a) => (Some(a), None),
+        None => {
+            let mut c = first.chars();
+            (None, Some(c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()))
+        }
+    }
+}
+
+/// Line 6 once an app is picked for this phone: done, and the phone is ready when 1–5 are.
+pub fn with_app(c: &mut Checklist, name: &str, bundle: &str) {
+    if !c.can_test {
+        return;
+    }
+    if let Some(s) = c.steps.iter_mut().find(|s| s.n == 6) {
+        *s = step(6, APP, State::Done, format!("{name} · {bundle}"));
+    }
+    c.done = c.steps.iter().filter(|s| matches!(s.state, State::Done | State::Soon)).count();
+    c.ready = c.done == c.steps.len();
+}
+
+/// The app picked for each phone (`ios/setup.json` `apps`: `{udid: {name, bundle}}`).
+pub fn picked_app(udid: &str) -> Option<PhoneApp> {
+    let v = &saved()["apps"][udid];
+    Some(PhoneApp { name: v["name"].as_str()?.to_owned(), bundle: v["bundle"].as_str().filter(|b| valid_bundle(b))?.to_owned() })
+}
+
+pub fn pick_app(udid: &str, app: &PhoneApp) -> Result<(), String> {
+    let mut apps = saved()["apps"].clone();
+    if !apps.is_object() {
+        apps = serde_json::json!({});
+    }
+    apps[udid] = serde_json::json!({ "name": app.name, "bundle": app.bundle });
+    save("apps", apps)
+}
+
 /// The one line of a failed build or install worth showing: Xcode's first `error:`, else the last
 /// line that says something.
 pub fn reason(log: &str) -> String {
@@ -413,7 +497,11 @@ pub fn checklist(d: &DeviceFacts, h: &HostFacts, chosen: Option<&str>, now: Syst
 
     // 6. Which app to test: picked from the phone's own list (E17 PR 3).
     let can_test = steps.iter().all(|s| matches!(s.state, State::Done | State::Soon));
-    steps.push(if can_test { step(6, APP, State::Todo, "Pick the app on this iPhone that fastpilot should test.") } else { step(6, APP, State::Waiting, WAIT) });
+    steps.push(if can_test {
+        Step { button: button("Use this app", "pick_app", false), ..step(6, APP, State::Todo, "Pick the app on this iPhone that fastpilot should test.") }
+    } else {
+        step(6, APP, State::Waiting, WAIT)
+    });
 
     let done = steps.iter().filter(|s| matches!(s.state, State::Done | State::Soon)).count();
     Checklist { udid: d.udid.clone(), name: d.name.clone(), os: d.os_version.clone(), plugged_in: d.reachable(), ready: done == steps.len(), done, can_test, steps }
@@ -423,7 +511,7 @@ pub fn checklist(d: &DeviceFacts, h: &HostFacts, chosen: Option<&str>, now: Syst
 /// still to do, and that fastpilot shows the card. It starts with the marker Chat turns into the
 /// card; never a terminal command, a variable or a bundle id to type.
 pub fn not_ready(c: &Checklist) -> String {
-    let todo: Vec<&str> = c.steps.iter().filter(|s| s.n <= 5 && !matches!(s.state, State::Done | State::Soon)).map(|s| s.title).collect();
+    let todo: Vec<&str> = c.steps.iter().filter(|s| (s.n <= 5 || s.state == State::Todo) && !matches!(s.state, State::Done | State::Soon)).map(|s| s.title).collect();
     format!(
         "{MARK}{} is not ready for tests (to do: {}). fastpilot shows the person a \"Set up this iPhone\" card below your answer and on the Device page, with a button or one instruction for each step, and checks it again by itself. Say so in one sentence: do not give terminal commands, environment variables or build steps, and do not ask for a bundle id.",
         c.udid,
@@ -588,6 +676,32 @@ mod tests {
         let shared = home_as_tilde("Signing Identity: \"Apple Development: Yogi Ariyanto (ABCDE12345)\"\nerror: No profile for team someone.name+ios@example.co.id. Contact a@b.");
         assert_eq!(shared, "Signing Identity: \"Apple Development: <you>\"\nerror: No profile for team <email>. Contact a@b.", "no real name or Apple ID in Copy details");
         assert!(valid_prefix("dev.fastpilot.m0a1b2c3d") && !valid_prefix("dev.fastpilot.m0A1B2C3D") && !valid_prefix("com.evil;rm") && !valid_prefix("dev.fastpilot.m0a1b2c3"));
+    }
+
+    #[test]
+    fn the_app_list_and_its_best_match() {
+        let v = serde_json::json!({ "result": { "apps": [
+            { "bundleIdentifier": "com.motmaina.customer", "name": "Motmaina", "hidden": false },
+            { "bundleIdentifier": "com.apple.mobilesafari", "name": "Safari" },
+            { "bundleIdentifier": "dev.fastpilot.m0a1b2c3d.runner", "name": "FastpilotHost" },
+            { "bundleIdentifier": "com.tokopedia.tkpd", "name": "Tokopedia" },
+            { "bundleIdentifier": "com.x.clip", "name": "Clip", "appClip": true },
+            { "bundleIdentifier": "bad id;rm", "name": "Bad" },
+            { "bundleIdentifier": "com.gojek.app", "name": "Gojek\u{202e}" }
+        ] } });
+        let apps = parse_apps(&v);
+        assert_eq!(apps.iter().map(|a| (a.name.as_str(), a.bundle.as_str())).collect::<Vec<_>>(), vec![("Gojek", "com.gojek.app"), ("Motmaina", "com.motmaina.customer"), ("Tokopedia", "com.tokopedia.tkpd")]);
+        assert_eq!(best_match(&apps, "Motmaina web-stg").0.map(|a| a.bundle.as_str()), Some("com.motmaina.customer"));
+        assert_eq!(best_match(&apps, "Shopee staging"), (None, Some("Shopee".to_owned())));
+        assert_eq!(best_match(&apps, "My app"), (None, None));
+        let newer = HostFacts { xcode: Some("27.1".into()), sdk: Some("27.1".into()), teams: parse_teams(TEAMS_ONE.as_bytes()), profiles: vec![Profile { expires: at(7 * 86_400), devices: vec![], team: "T".into(), app: "FastpilotHost.app".into() }], ..mac() };
+        let mut c = checklist(&phone(), &newer, None, at(0));
+        assert_eq!((c.steps[5].state, c.steps[5].button.as_ref().map(|b| b.action)), (State::Todo, Some("pick_app")));
+        with_app(&mut c, "Motmaina", "com.motmaina.customer");
+        assert_eq!((c.steps[5].state, c.steps[5].text.as_str(), c.ready, c.done), (State::Done, "Motmaina · com.motmaina.customer", true, 6));
+        let mut waiting = checklist(&phone(), &mac(), None, at(0));
+        with_app(&mut waiting, "Motmaina", "com.motmaina.customer");
+        assert_eq!(waiting.steps[5].state, State::Waiting, "an app is used only once the helper is there");
     }
 
     #[test]

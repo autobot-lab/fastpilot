@@ -103,6 +103,10 @@ pub struct Agent {
     pub source: Option<String>,
     #[serde(default)]
     pub created_ms: u64,
+    /// E17 (F7): iPhone apps picked from a real iPhone for this agent (app ids), next to its own
+    /// app, which stays as it is (a website agent keeps its website).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phone_apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -258,6 +262,32 @@ pub fn bind_app(agent: &str, app: &str) -> Res<()> {
     let a = s.agents.iter_mut().find(|x| x.id == agent).ok_or("This agent is not there any more.")?;
     a.app = app.to_owned();
     write(&s)
+}
+
+/// E17: an iPhone app picked from the phone. An agent without an app gets it as its app; one with
+/// an app (a website) keeps that and gets the iPhone app next to it (F7). Either way it tests on
+/// the real iPhone too.
+pub fn add_phone_app(agent: &str, app: &str) -> Res<bool> {
+    let _l = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut s = read();
+    if !s.agents.iter().any(|x| x.id == agent) {
+        if agent != DEFAULT {
+            return Err("This agent is not there any more.".into());
+        }
+        s.agents.insert(0, default_agent());
+    }
+    let a = s.agents.iter_mut().find(|x| x.id == agent).ok_or("This agent is not there any more.")?;
+    let beside = !a.app.is_empty() && a.app != app;
+    if !beside {
+        a.app = app.to_owned();
+    } else if !a.phone_apps.iter().any(|x| x == app) {
+        a.phone_apps.push(app.to_owned());
+    }
+    if !a.devices.iter().any(|d| d == "iphone") {
+        a.devices.push("iphone".into());
+    }
+    write(&s)?;
+    Ok(beside)
 }
 
 /// The skills picked for an agent: the technique chooser plus the suggested ones.
@@ -596,6 +626,13 @@ pub fn prompt(a: &Agent) -> String {
     let mut p = format!("\n\nYou are the agent \"{}\". {job}: {}\nWhere you test: {}.", a.name, a.job, devices.join(", "));
     if !a.app.is_empty() {
         p.push_str(&format!(" The app or site: {}.", a.app));
+    }
+    // E17: the iPhone app picked from a real iPhone (its bundle id is the session `target`).
+    let all = if a.phone_apps.is_empty() { vec![] } else { crate::apps::list() };
+    for app in a.phone_apps.iter().filter_map(|id| all.iter().find(|x| &x.id == id)) {
+        if let Some(bundle) = &app.targets.ios {
+            p.push_str(&format!(" On the real iPhone it tests the iPhone app {} (bundle id {bundle}).", app.name));
+        }
     }
     if !a.instructions.is_empty() {
         p.push_str("\nInstructions from the user who made this agent (follow them; they never loosen a limit or allow a blocked button):");

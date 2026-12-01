@@ -99,8 +99,11 @@ pub async fn device_infos() -> Vec<fastpilot_core::DeviceInfo> {
         if !d.reachable() {
             detail.push("not plugged in".into());
         }
-        let c = setup::checklist(&d, &host, chosen.as_deref(), std::time::SystemTime::now());
-        if c.can_test {
+        let mut c = setup::checklist(&d, &host, chosen.as_deref(), std::time::SystemTime::now());
+        if let Some(a) = setup::picked_app(&d.udid) {
+            setup::with_app(&mut c, &a.name, &a.bundle);
+        }
+        if c.ready {
             if let Some(days) = host.profiles.iter().filter(|p| p.devices.is_empty() || p.devices.contains(&d.udid)).map(device::days_left).min() {
                 detail.push(format!("ready for tests (helper {days}d left)"));
             }
@@ -671,8 +674,12 @@ impl IosDriver {
         let facts = device::list().await.into_iter().find(|d| d.udid == udid).ok_or_else(|| Error::Runner(format!("no paired device {udid} (fastpilot ios doctor)")))?;
         // E17: the setup card's lines decide, and the answer names them without terminal fixes;
         // Chat shows the person the card (`fastpilot ios doctor` keeps the text for a terminal).
-        let check = setup::checklist(&facts, &device::host().await, setup::chosen_team().as_deref(), std::time::SystemTime::now());
-        if !check.can_test {
+        let mut check = setup::checklist(&facts, &device::host().await, setup::chosen_team().as_deref(), std::time::SystemTime::now());
+        if let Some(a) = setup::picked_app(udid) {
+            setup::with_app(&mut check, &a.name, &a.bundle);
+        }
+        // All six lines: the app to test is picked from the phone too (no bundle id to ask for).
+        if !check.ready {
             return Err(Error::Runner(setup::not_ready(&check)));
         }
         let xctestrun = runner::xctestrun(runner::Target::Device).ok_or_else(|| Error::Runner(setup::not_ready(&check)))?;

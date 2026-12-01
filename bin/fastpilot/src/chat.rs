@@ -3354,6 +3354,36 @@ fn acts_at_once(p: &Proposal, _user: &str) -> Option<Option<&'static str>> {
     }
 }
 
+/// E17: the agent of the chat holding setup card `id`.
+pub fn card_agent(id: &str) -> Option<String> {
+    card_chat(id).map(|k| chat_agent(&k))
+}
+
+/// E17: the phone of setup card `id` is ready (the person picked the app on it). The card shows
+/// `line`; then Chat goes on with the request that asked for the phone: the person's own message
+/// before the card, sent again exactly as they wrote it. Security M-E17: nothing else goes into
+/// that message (an app's or a phone's name is not the person's words, and "own words" checks read
+/// it); the bot learns the phone and app from the agent's prompt. Once per card; `false` when
+/// nothing was sent (no such message, or an answer is running).
+pub fn iphone_ready(id: &str, line: &str) -> Res<bool> {
+    let key = card_chat(id).ok_or("This chat is not there any more.")?;
+    let (agent, original, first) = {
+        let c = chat_of(&key);
+        let i = c.msgs.iter().position(|m| m.proposals.iter().any(|p| p.id == id)).ok_or("This card is not there any more.")?;
+        let first = c.msgs[i].proposals.iter().any(|p| p.id == id && p.kind == "iphone_setup" && p.status == "pending");
+        (c.agent_id(), c.msgs[..i].iter().rev().find(|m| m.role == "user").map(|m| m.text.clone()), first)
+    };
+    if !first {
+        return Ok(false);
+    }
+    set_card(id, |p| {
+        p.status = "applied".into();
+        p.note = Some(line.to_owned());
+    });
+    let Some(original) = original else { return Ok(false) };
+    Ok(send(&agent, Some(&key), &original).is_ok())
+}
+
 /// E17: the "Set up this iPhone" card for phone `udid` (its lines come live from `/api/ios/setup`,
 /// and its buttons work only for a phone that is listed there).
 fn iphone_card(udid: &str) -> Proposal {
