@@ -466,7 +466,7 @@ const IOS_PICKED_BEFORE_SETUP: &str = "you picked it for tests · set up iPhone 
 /// Build the iPhone test runner (`fastpilot setup ios --yes`, its output in the log). `None`
 /// without Xcode.
 fn ios_plan() -> Option<Plan> {
-    if !cfg!(target_os = "macos") || !std::process::Command::new("xcodebuild").arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) {
+    if !cfg!(target_os = "macos") || !fastpilot_ios::xcode::std_command("xcodebuild").arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) {
         return None;
     }
     let exe = std::env::current_exe().ok()?;

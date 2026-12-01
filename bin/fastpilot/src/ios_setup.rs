@@ -52,7 +52,7 @@ pub fn explain(output: &str) -> &'static str {
 }
 
 fn run(program: &str, args: &[&str]) -> (bool, String) {
-    match std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output() {
+    match fastpilot_ios::xcode::std_command(program).args(args).stdin(std::process::Stdio::null()).output() {
         Ok(o) => (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
         Err(e) => (false, e.to_string()),
     }
@@ -103,7 +103,7 @@ fn build_runner(xcode: &str, again: &str, mut tick: impl FnMut(std::time::Durati
     let log = std::fs::File::create(&log_file).map_err(|e| format!("The build log could not be written to {} ({e}).", log_file.display()))?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
     let started = std::time::Instant::now();
-    let mut child = std::process::Command::new("xcodebuild")
+    let mut child = fastpilot_ios::xcode::std_command("xcodebuild")
         .args(["build-for-testing", "-project"])
         .arg(&project)
         .args(["-scheme", "FastpilotRunner", "-sdk", "iphonesimulator", "-destination", "generic/platform=iOS Simulator", "-derivedDataPath"])

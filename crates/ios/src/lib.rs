@@ -8,6 +8,7 @@ pub mod runner;
 pub mod setup;
 pub mod usbmux;
 pub mod webinspector;
+pub mod xcode;
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -54,7 +55,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 async fn simctl(args: &[&str]) -> std::result::Result<String, Error> {
-    let out = Command::new("xcrun")
+    let out = crate::xcode::command("xcrun")
         .arg("simctl")
         .args(args)
         .output()
@@ -797,7 +798,7 @@ impl IosDriver {
         let empty = std::env::temp_dir().join(format!("fastpilot-empty-{}", std::process::id()));
         std::fs::create_dir_all(&empty).map_err(|e| CoreError::Driver(e.to_string()))?;
         for dest in ["Documents", "Library", "tmp"] {
-            let out = Command::new("xcrun")
+            let out = crate::xcode::command("xcrun")
                 .args(["devicectl", "device", "copy", "to", "--device", &self.udid, "--domain-type", "appDataContainer", "--domain-identifier", &bundle])
                 .arg("--source")
                 .arg(&empty)
@@ -1146,7 +1147,7 @@ impl Driver for IosDriver {
                 // Runner first (iOS 16.4+); else devicectl opens it in Safari or the app.
                 if self.call("openUrl", json!({ "url": target })).await.is_err() {
                     let app = if target.starts_with("http") { "com.apple.mobilesafari".to_owned() } else { lock(&self.bundle).clone() };
-                    let out = Command::new("xcrun")
+                    let out = crate::xcode::command("xcrun")
                         .args(["devicectl", "device", "process", "launch", "--device", &self.udid, "--payload-url", target, &app])
                         .output()
                         .await
@@ -1305,7 +1306,7 @@ impl Driver for IosDriver {
             return Err(CoreError::Flow("already recording".into()));
         }
         let path = std::env::temp_dir().join(format!("fastpilot-{}-{}.mp4", self.udid, std::process::id()));
-        let child = Command::new("xcrun")
+        let child = crate::xcode::command("xcrun")
             .args(["simctl", "io", &self.udid, "recordVideo", "--codec", "h264", "--force"])
             .arg(&path)
             .stdin(Stdio::null())

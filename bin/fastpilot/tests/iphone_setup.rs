@@ -20,10 +20,10 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const UDID: &str = "00008140-000A1C2E3F45001E";
 
 const XCRUN: &str = r#"#!/bin/bash
-echo "xcrun $*" >> "$FAKE/calls.log"
+echo "xcrun $* ${DEVELOPER_DIR:+[DEVELOPER_DIR=$DEVELOPER_DIR]}" >> "$FAKE/calls.log"
 case "$1" in
   simctl) echo '{"devices":{}}';;
-  --sdk) cat "$FAKE/sdk";;
+  --sdk) if [ -n "$DEVELOPER_DIR" ]; then cat "$DEVELOPER_DIR/fake-sdk"; else cat "$FAKE/sdk"; fi;;
   devicectl)
     [ "$2" = "--version" ] && { echo 397.24; exit 0; }
     out=""; prev=""; for a in "$@"; do [ "$prev" = "-j" ] && out="$a"; prev="$a"; done
@@ -48,7 +48,7 @@ exit 0
 /// `-version`, and `build-for-testing` of the helper: a signed host app whose profile lists the
 /// phone (7 days, as a free Apple ID's), or Xcode's "No Accounts" error with `$FAKE/build-fails`.
 const XCODEBUILD: &str = r#"#!/bin/bash
-echo "xcodebuild $*" >> "$FAKE/calls.log"
+echo "xcodebuild $* ${DEVELOPER_DIR:+[DEVELOPER_DIR=$DEVELOPER_DIR]}" >> "$FAKE/calls.log"
 if [ "$1" = "build-for-testing" ]; then
   dd=""; dest=""; prev=""; for a in "$@"; do [ "$prev" = "-derivedDataPath" ] && dd="$a"; [ "$prev" = "-destination" ] && dest="${a#id=}"; prev="$a"; done
   echo "note: building in $HOME/.fastpilot/ios/src for $USER"
@@ -64,12 +64,14 @@ if [ "$1" = "build-for-testing" ]; then
   touch "$p/FastpilotRunnerDevice_iphoneos27.1-arm64.xctestrun"
   exit 0
 fi
-echo "Xcode $(cat "$FAKE/xcode")"
+if [ -n "$DEVELOPER_DIR" ]; then echo "Xcode $(cat "$DEVELOPER_DIR/fake-version")"; else echo "Xcode $(cat "$FAKE/xcode")"; fi
 echo 'Build version 16B40'
 "#;
 const SECURITY: &str = "#!/bin/bash\necho \"security $*\" >> \"$FAKE/calls.log\"\necho '     0 valid identities found'\n";
 const DEFAULTS: &str = "#!/bin/bash\necho \"defaults $*\" >> \"$FAKE/calls.log\"\n[ -e \"$FAKE/teams.plist\" ] && cat \"$FAKE/teams.plist\" || { echo 'Domain com.apple.dt.Xcode does not exist' >&2; exit 1; }\n";
 const OPEN: &str = "#!/bin/bash\necho \"open $*\" >> \"$FAKE/calls.log\"\n";
+/// Never to be run: fastpilot changes nothing outside itself (F3).
+const NEVER: &str = "#!/bin/bash\necho \"NEVER $0 $*\" >> \"$FAKE/calls.log\"\nexit 1\n";
 
 const DEVICES: &str = r#"{"info":{"jsonVersion":2},"result":{"devices":[{"connectionProperties":{"pairingState":"paired","tunnelState":"disconnected","transportType":"wired"},"deviceProperties":{"name":"Yogi's iPhone","osVersionNumber":"27.2.1","developerModeStatus":"enabled","ddiServicesAvailable":false},"hardwareProperties":{"platform":"iOS","udid":"00008140-000A1C2E3F45001E"}}]}}"#;
 
@@ -101,7 +103,7 @@ fn fakes(home: &Path) -> (String, std::path::PathBuf) {
     let fake = home.join("fake");
     std::fs::create_dir_all(&bin).expect("bin");
     std::fs::create_dir_all(&fake).expect("fake");
-    for (name, text) in [("xcrun", XCRUN), ("xcodebuild", XCODEBUILD), ("security", SECURITY), ("defaults", DEFAULTS), ("open", OPEN)] {
+    for (name, text) in [("xcrun", XCRUN), ("xcodebuild", XCODEBUILD), ("security", SECURITY), ("defaults", DEFAULTS), ("open", OPEN), ("xcode-select", NEVER), ("sudo", NEVER), ("osascript", NEVER)] {
         std::fs::write(bin.join(name), text).expect("script");
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -569,6 +571,76 @@ fn the_app_comes_from_the_phone_and_chat_goes_on() {
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.join(".fastpilot/ios/setup.json")).expect("setup.json")).expect("json");
     assert_eq!(saved["apps"][UDID]["bundle"], "com.motmaina.customer");
     assert!(!saved.to_string().contains("tokopedia"), "the phone's other apps are not stored: {saved}");
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A second Xcode in ~/Applications, as the App Store or a download leaves it.
+fn second_xcode(home: &Path, version: &str) -> std::path::PathBuf {
+    let app = home.join(format!("Applications/Xcode-{version}.app"));
+    let dev = app.join("Contents/Developer");
+    let sdk = dev.join("Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk");
+    std::fs::create_dir_all(&sdk).expect("sdk");
+    std::fs::write(app.join("Contents/version.plist"), format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"#)).expect("plist");
+    std::fs::write(sdk.join("SDKSettings.plist"), format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Version</key><string>{version}</string></dict></plist>"#)).expect("plist");
+    std::fs::write(dev.join("fake-version"), version).expect("version");
+    std::fs::write(dev.join("fake-sdk"), format!("{version}\n")).expect("sdk");
+    dev
+}
+
+/// E17 PR 4 (F3): Xcode 16.1 is in use and Xcode 27.1 is also on the Mac: line 1 offers "Use Xcode
+/// 27.1"; the click makes fastpilot's own xcodebuild/xcrun/devicectl run with DEVELOPER_DIR set to
+/// it (no sudo, no xcode-select, no password window), remembered after a restart. F8: with real
+/// phones off the card says so, and the red card's words are on the page.
+#[test]
+fn another_xcode_is_used_by_fastpilot_alone_and_phones_off_says_so() {
+    let home = std::env::temp_dir().join(format!("fdd-device-e17-xcode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let (path, fake) = fakes(&home);
+    let dev = second_xcode(&home, "27.1");
+    let ui = start(&home, &path, &fake);
+    let post = |path: &str, body: Value| {
+        let (st, text) = request(&ui, "POST", path, &body.to_string());
+        (st, json_of(&text))
+    };
+    let p = phone(&ui);
+    assert_eq!(p["steps"][0]["text"], "Xcode 27.1 is installed on this Mac, but Xcode 16.1 is in use.", "{p}");
+    assert_eq!((p["steps"][0]["button"]["label"].as_str(), p["steps"][0]["button"]["action"].as_str()), (Some("Use Xcode 27.1"), Some("use_xcode")));
+    let (st, r) = post("/api/ios/setup", json!({ "udid": UDID, "action": "use_xcode" }));
+    assert_eq!((st, r["ok"].as_str()), (200, Some("fastpilot uses Xcode 27.1 now. Nothing else on this Mac changed.")), "{r}");
+    std::thread::sleep(Duration::from_secs(3));
+    let p = phone(&ui);
+    assert_eq!((p["steps"][0]["state"].as_str(), p["steps"][0]["text"].as_str()), (Some("done"), Some("Xcode 27.1 can test iOS 27.2.")), "{p}");
+    let log = calls(&fake);
+    let tag = format!("[DEVELOPER_DIR={}]", dev.display());
+    assert!(log.lines().any(|l| l.starts_with("xcodebuild -version") && l.ends_with(&tag)), "{log}");
+    assert!(log.lines().any(|l| l.starts_with("xcrun devicectl list devices") && l.ends_with(&tag)), "{log}");
+    assert!(!log.contains("NEVER"), "no sudo, xcode-select or password window: {log}");
+    drop(ui);
+
+    // Remembered after a restart.
+    let ui = start(&home, &path, &fake);
+    assert_eq!(phone(&ui)["steps"][0]["text"], "Xcode 27.1 can test iOS 27.2.");
+    let post = |path: &str, body: Value| {
+        let (st, text) = request(&ui, "POST", path, &body.to_string());
+        (st, json_of(&text))
+    };
+
+    // F8: real phones off; the card says so, the page has the red card; turned on again.
+    let (st, r) = post("/api/settings", json!({ "key": "allow_physical_devices", "value": false }));
+    assert_eq!(st, 200, "{r}");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(json_of(&request(&ui, "GET", "/api/ios/setup", "").1)["off"], true);
+    let (_, js) = request(&ui, "GET", "/assets/iphone.js", "");
+    for words in ["Allow tests on a plugged-in phone?", "Real phone", "Not now", "Allow real phones", "Turn on…", "Off. Turn it on to test on an iPhone or Android phone that is plugged in."] {
+        assert!(js.contains(words), "{words}");
+    }
+    let (st, _) = post("/api/settings", json!({ "key": "allow_physical_devices", "value": true }));
+    assert_eq!(st, 200);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(json_of(&request(&ui, "GET", "/api/ios/setup", "").1)["off"], false);
+    assert!(!calls(&fake).contains("NEVER"), "{}", calls(&fake));
     drop(ui);
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use tokio::process::Command;
 
 /// What `devicectl list devices` reports for one device (fields absent while disconnected
 /// are `None`).
@@ -134,6 +133,8 @@ pub struct HostFacts {
     pub profiles: Vec<Profile>,
     /// E17: the signing teams Xcode knows (Settings › Accounts).
     pub teams: Vec<crate::setup::Team>,
+    /// E17 (F3): every Xcode on this Mac, for "Use Xcode 27.1".
+    pub xcodes: Vec<crate::xcode::Installed>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -248,7 +249,7 @@ pub fn preflight(d: &DeviceFacts, h: &HostFacts, now: SystemTime) -> Vec<Problem
 }
 
 async fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd).args(args).output().await.ok()?;
+    let out = crate::xcode::command(cmd).args(args).output().await.ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -267,7 +268,7 @@ pub async fn devicectl_json_within(args: &[&str], secs: u64) -> Result<Value, St
     let mut full: Vec<&str> = vec!["devicectl"];
     full.extend_from_slice(args);
     full.extend_from_slice(&["-j", &p]);
-    let run = Command::new("xcrun").args(&full).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true).output();
+    let run = crate::xcode::command("xcrun").args(&full).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true).output();
     let out = tokio::time::timeout(Duration::from_secs(secs), run).await;
     let v = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let _ = std::fs::remove_file(&path);
@@ -312,7 +313,7 @@ pub async fn host() -> HostFacts {
     let profiles = runner_profiles(&device_build_dir());
     // E17: Xcode's own record of the Apple IDs signed in (`defaults`, so a test can stand in for it).
     let teams = run("defaults", &["export", "com.apple.dt.Xcode", "-"]).await.map(|x| crate::setup::parse_teams(x.as_bytes())).unwrap_or_default();
-    HostFacts { devicectl, xcodebuild, xcode, sdk, identities, runner_built: !profiles.is_empty(), profiles, teams }
+    HostFacts { devicectl, xcodebuild, xcode, sdk, identities, runner_built: !profiles.is_empty(), profiles, teams, xcodes: crate::xcode::installed() }
 }
 
 /// Paired phones as `devicectl list devices` has them, without asking each phone anything (no lock

@@ -40,8 +40,17 @@ fn forget() {
     *LAST.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
+/// Real phones are turned off (`allow_physical_devices = false`), as it is now: not `config::flag`,
+/// which this process pins once read; the person may have just turned it on with the red card.
+fn phones_off() -> bool {
+    match fastpilot_core::config::current("allow_physical_devices") {
+        fastpilot_core::config::Source::Env(v) | fastpilot_core::config::Source::File(v) => matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no" | "off"),
+        fastpilot_core::config::Source::Default => false,
+    }
+}
+
 async fn read() -> Value {
-    let off = !fastpilot_core::config::flag("allow_physical_devices");
+    let off = phones_off();
     if !cfg!(target_os = "macos") {
         return json!({ "phones": [], "off": off });
     }
@@ -74,6 +83,7 @@ async fn read() -> Value {
 /// `allow_physical_devices = false`).
 pub async fn api_state(axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
     let mut v = state().await;
+    v["off"] = Value::Bool(phones_off());
     if let Some(udid) = q.get("udid")
         && let Some(list) = v["phones"].as_array_mut()
     {
@@ -104,6 +114,14 @@ pub async fn api_change(axum::Json(body): axum::Json<Value>) -> Response {
             setup::choose_team(&teams, body["team"].as_str().unwrap_or(""))
         }
         "install_helper" => start_install(udid).await,
+        "use_xcode" => {
+            let host = fastpilot_ios::device::host().await;
+            let os = phone["os"].as_str().unwrap_or("");
+            match fastpilot_ios::xcode::newer_for(&host.xcodes, os, host.xcode.as_deref()) {
+                Some(x) => fastpilot_ios::xcode::choose(x),
+                None => Err("There is no newer Xcode on this Mac for this iPhone.".into()),
+            }
+        }
         "pick_app" => {
             let name = phone["name"].as_str().unwrap_or("The iPhone").to_owned();
             match pick_app(udid, &name, body["bundle"].as_str().unwrap_or(""), body["agent"].as_str().unwrap_or(""), body["card"].as_str()).await {
@@ -271,7 +289,7 @@ async fn install(udid: &str, team: &str, prefix: &str) -> Result<(), (String, St
     let _ = std::fs::remove_file(&log_path);
     let log = open.open(&log_path).map_err(|e| fail(&format!("The build log could not be written ({e}).")))?;
     let err = log.try_clone().map_err(|e| fail(&e.to_string()))?;
-    let mut cmd = tokio::process::Command::new("xcodebuild");
+    let mut cmd = fastpilot_ios::xcode::command("xcodebuild");
     cmd.arg("build-for-testing")
         .arg("-project")
         .arg(src.join("ios-runner/FastpilotRunner.xcodeproj"))
