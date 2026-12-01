@@ -65,10 +65,12 @@ function chatRow(x, c, current) {
   const title = c.title || "New chat";
   // S1: a chat that waits its turn says how many go first.
   const waits = c.busy && c.waiting !== null && c.waiting !== undefined;
+  // E15: a working chat with messages waiting for its answer.
+  const queued = c.busy && c.queued ? `Working · ${c.queued} queued` : null;
   const del = h("button", { type: "button", class: "del", "aria-label": `Remove chat “${title}”`, title: "Remove chat", onclick: (e) => { e.preventDefault(); e.stopPropagation(); removeChat(x.agent.id, c, title); } }, icon("close", "sm"));
   return h("li", { class: "crow-li" },
-    h("a", { class: "crow" + (on ? " on" : ""), href: `#/agents/${x.agent.id}/chat/${c.id}`, "aria-current": on ? "page" : null, title },
-      h("span", { class: "t" }, title, waits ? h("small", { class: "wait" }, `Waiting · ${c.waiting} ahead`) : null),
+    h("a", { class: "crow" + (on ? " on" : ""), href: `#/agents/${x.agent.id}/chat/${c.id}`, "aria-current": on ? "page" : null, title, "aria-label": queued ? `${title}, working, ${c.queued} queued` : null },
+      h("span", { class: "t" }, title, waits ? h("small", { class: "wait" }, `Waiting · ${c.waiting} ahead`) : queued ? h("small", { class: "wait" }, queued) : null),
       c.busy ? h("span", { class: "spin", role: "img", "aria-label": waits ? "Waiting" : "Working" }) : null),
     del);
 }

@@ -866,7 +866,8 @@ fn agent_of(body: &Value) -> String {
 /// `{agent?, chat?, message}` starts the bot's answer in that chat (no chat: the agent's latest, or a
 /// new one; `new: true`: a new one); `{agent?, reset: true}`: the next message starts a new chat.
 /// FC4: `{agent?, chat, action: stop}` stops its answer; `{agent?, chat, action: remove}` removes it
-/// (kept 7 days, Undo).
+/// (kept 7 days, Undo). E15: a message while the chat answers is queued; `{agent?, chat, action:
+/// unqueue|requeue, id}` removes a queued one, or puts it back.
 async fn chat_send(axum::Json(body): axum::Json<Value>) -> Response {
     let agent = agent_of(&body);
     let chat = body["chat"].as_str();
@@ -881,6 +882,13 @@ async fn chat_send(axum::Json(body): axum::Json<Value>) -> Response {
             return match crate::chat::remove(&agent, chat.unwrap_or("")) {
                 Ok((line, undo)) => axum::Json(json!({ "message": line, "undo": undo })).into_response(),
                 Err(e) => refuse(StatusCode::UNPROCESSABLE_ENTITY, &e),
+            };
+        }
+        // E15: Remove a queued follow-up, and its Undo.
+        Some(a @ ("unqueue" | "requeue")) => {
+            return match crate::chat::unqueue(&agent, chat.unwrap_or(""), body["id"].as_str().unwrap_or(""), a == "requeue") {
+                Ok(m) => axum::Json(json!({ "message": m, "chat": crate::chat::state(&agent, chat) })).into_response(),
+                Err(e) => refuse(StatusCode::CONFLICT, &e),
             };
         }
         Some(_) => return refuse(StatusCode::BAD_REQUEST, "Unknown chat action."),
