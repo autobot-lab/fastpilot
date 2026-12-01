@@ -116,6 +116,10 @@ Shows whether Chrome, Android, and iOS are ready, with a ✓ or the reason why n
   iPhone only (a free Apple ID's helper works for 7 days, and the card tells you before it stops).
   Then pick the app to test from the list of apps on the phone. Plugged-in phones must be allowed
   first (the card asks).
+  The iPhone's row says where it stands on the right: **Not set up**, **Ready**, **Not answering**, or
+  **Not found** (with "Plug it in with a cable, unlock it and tap Trust"). When a free Apple ID's helper
+  is about to stop, the row offers **Reinstall helper**. If no Apple ID is signed in, **Open Xcode**
+  takes you to Xcode to add one (Settings › Accounts).
 - Only web? Chrome is enough.
 
 <img src="docs/images/18-device.png" width="768" alt="The iPhone row on the Device page for an example iPhone (Sam's iPhone, iOS 27.2.1, tagged Not set up) with its Set up this iPhone card open: 4 of 6 steps done. Xcode 27.2 can test iOS 27.2, the iPhone trusts this Mac, Developer Mode is on, and an Apple ID is signed in, each with a check mark. Step 5, fastpilot helper on the iPhone, has an Install helper on iPhone button; step 6, App to test, waits."">
@@ -349,7 +353,7 @@ fastpilot doctor
 |---|---|
 | The dashboard link doesn't work | It works once, for 10 minutes. Type `fastpilot` again for a fresh one. Choose "Remember this browser" so a bookmark works next time |
 | Chrome or Android isn't ready | **Device** › Fix buttons, or `fastpilot setup web` / `fastpilot setup android` |
-| A plugged-in iPhone isn't ready | **Device** › **Set up this iPhone**, and follow the steps |
+| A plugged-in iPhone isn't ready, or says **Not found** or **Not answering** | **Device** › **Set up this iPhone**, and follow the steps. For **Not found** and **Not answering**: unplug and plug in the cable, unlock the iPhone and tap Trust |
 | The iPhone simulator isn't ready | `fastpilot setup ios` (once, with Xcode) |
 | fastpilot doesn't show up in Claude | Run `fastpilot doctor`, then `fastpilot init --global` |
 | A test stops with "Blocked by limits" | That's on purpose. See **Settings › Limits & permissions** |
