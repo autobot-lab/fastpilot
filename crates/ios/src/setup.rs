@@ -188,7 +188,61 @@ pub fn home_as_tilde(text: &str) -> String {
     if let Some(user) = std::env::var_os("USER").map(|u| u.to_string_lossy().into_owned()).filter(|u| u.len() > 2) {
         t = t.replace(&format!("/Users/{user}"), "~").replace(&user, "~");
     }
+    without_emails(&without_identity_names(&t))
+}
+
+/// Security L32: Xcode names the signing identity with the person's real name ("Apple Development:
+/// Yogi A. (ABCDE12345)"); Copy details says `<you>` instead.
+fn without_identity_names(text: &str) -> String {
+    let mut t = text.to_owned();
+    for mark in ["Apple Development: ", "Apple Distribution: ", "iPhone Developer: ", "iPhone Distribution: "] {
+        let mut out = String::new();
+        let mut rest = t.as_str();
+        while let Some(i) = rest.find(mark) {
+            out.push_str(&rest[..i + mark.len()]);
+            out.push_str("<you>");
+            let after = &rest[i + mark.len()..];
+            rest = match after.find(')') {
+                Some(j) if !after[..j].contains('\n') => &after[j + 1..],
+                _ => after.find(['"', '\n']).map(|j| &after[j..]).unwrap_or(""),
+            };
+        }
+        out.push_str(rest);
+        t = out;
+    }
     t
+}
+
+/// Security L32: e-mail addresses (an Apple ID) as `<email>`.
+fn without_emails(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let local = |c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c);
+    let domain = |c: char| c.is_ascii_alphanumeric() || ".-".contains(c);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '@' {
+            let mut a = out.chars().rev().take_while(|c| local(*c)).count();
+            let mut b = i + 1;
+            while b < chars.len() && domain(chars[b]) {
+                b += 1;
+            }
+            let dom: String = chars[i + 1..b].iter().collect();
+            let dom = dom.trim_end_matches('.');
+            if a > 0 && dom.contains('.') && !dom.starts_with('.') {
+                while a > 0 {
+                    out.pop();
+                    a -= 1;
+                }
+                out.push_str("<email>");
+                i += 1 + dom.chars().count();
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// The team the helper is signed with: the picked one, else the only one; `None` until there is one.
@@ -531,6 +585,8 @@ mod tests {
         assert_eq!(c, base, "done shows from the helper's profile");
         assert_eq!(reason("note: x\n/Users/u/p.xcodeproj: error: No Accounts: Add a new account in Accounts settings\n** BUILD FAILED **"), "No Accounts: Add a new account in Accounts settings.");
         assert_eq!(reason("devicectl took longer than 300 s"), "devicectl took longer than 300 s.");
+        let shared = home_as_tilde("Signing Identity: \"Apple Development: Yogi Ariyanto (ABCDE12345)\"\nerror: No profile for team someone.name+ios@example.co.id. Contact a@b.");
+        assert_eq!(shared, "Signing Identity: \"Apple Development: <you>\"\nerror: No profile for team <email>. Contact a@b.", "no real name or Apple ID in Copy details");
         assert!(valid_prefix("dev.fastpilot.m0a1b2c3d") && !valid_prefix("dev.fastpilot.m0A1B2C3D") && !valid_prefix("com.evil;rm") && !valid_prefix("dev.fastpilot.m0a1b2c3"));
     }
 

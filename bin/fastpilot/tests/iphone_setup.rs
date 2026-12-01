@@ -390,6 +390,11 @@ fn install_helper_builds_signs_and_installs_without_a_source_tree() {
     let details = s["details"].as_str().expect("details");
     assert!(details.contains("No Accounts") && details.contains("~/.fastpilot/ios/src"), "{details}");
     assert!(!details.contains(&home.display().to_string()), "the home folder is ~: {details}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(home.join(".fastpilot/ios/helper-build.log")).expect("log").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the build log is the person's own");
+    }
 
     // Try again: Building, Installing, Starting, then Trust until the developer is trusted, done.
     std::fs::remove_file(fake.join("build-fails")).expect("rm");

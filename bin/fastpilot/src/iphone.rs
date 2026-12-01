@@ -173,7 +173,12 @@ async fn install(udid: &str, team: &str, prefix: &str) -> Result<(), (String, St
     crate::ios_setup::write_sources(&src).map_err(|e| fail(&format!("The helper's files could not be written ({e}).")))?;
     let _ = std::fs::remove_dir_all(build.join("Build/Products"));
     let log_path = home.join("helper-build.log");
-    let log = std::fs::File::create(&log_path).map_err(|e| fail(&format!("The build log could not be written ({e}).")))?;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let _ = std::fs::remove_file(&log_path);
+    let log = open.open(&log_path).map_err(|e| fail(&format!("The build log could not be written ({e}).")))?;
     let err = log.try_clone().map_err(|e| fail(&e.to_string()))?;
     let mut cmd = tokio::process::Command::new("xcodebuild");
     cmd.arg("build-for-testing")
