@@ -224,13 +224,41 @@ function folded(onOpen) {
     h("button", { type: "button", class: "lk", onclick: onOpen }, "Open the current steps"));
 }
 
+// F8: real phones are a limit. Turning it on is the person's click on a red card, with the safe
+// choice first, dark and focused; Esc keeps it off. The setting is the one of Settings › Limits.
+function allowPhones() {
+  const back = document.activeElement;
+  const done = async (yes) => {
+    dlg.close();
+    dlg.remove();
+    if (back && back.isConnected) back.focus();
+    if (!yes) return;
+    try {
+      const r = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key: "allow_physical_devices", value: true }) });
+      if (!r.ok) throw new Error((await r.text()).replace(/^fastpilot ui: /, "") || "Not saved.");
+      toast("Real phones are allowed. You can turn this off again in Settings › Limits & permissions.", true);
+    } catch (e) { toast(e.message); }
+    window.dispatchEvent(new Event("iphone-setup-reload"));
+  };
+  const no = h("button", { type: "button", class: "btn p", onclick: () => done(false) }, "Not now");
+  const dlg = h("dialog", { class: "cdlg rc-dlg", role: "alertdialog", "aria-modal": "true", "aria-labelledby": "rc-t", "aria-describedby": "rc-d" },
+    h("div", { class: "rh" }, h("span", { class: "ico", "aria-hidden": "true" }, icon("risk")), h("h2", { id: "rc-t" }, "Allow tests on a plugged-in phone?"), h("span", { class: "pl" }, "Real phone")),
+    h("p", { id: "rc-d" }, "fastpilot will open apps and tap on your iPhone while it tests, like you would. It follows the same limits as everything else. You can turn this off again in Settings › Limits & permissions."),
+    h("div", { class: "btns tight" }, no, h("button", { type: "button", class: "btn risk", onclick: () => done(true) }, "Allow real phones")));
+  dlg.addEventListener("cancel", (e) => { e.preventDefault(); done(false); });
+  document.body.append(dlg);
+  dlg.showModal();
+  no.focus();
+}
+
 // The Device page's rows: one per paired iPhone, its card under it.
 const open = new Set();
 function rows(phones, off) {
   if (off) {
-    return [h("div", { class: "row dev-line", "data-kind": "iphone" },
-      h("div", {}, h("div", { class: "t" }, h("span", { class: "dot fail", "aria-hidden": "true" }), "Phones plugged in"),
-        h("div", { class: "s" }, "Off. Turn it on to test on an iPhone or Android phone that is plugged in.")))];
+    return [h("div", { class: "row dev-line", "data-kind": "phones-off" },
+      h("div", {}, h("div", { class: "t" }, h("span", { class: "dot off", "aria-hidden": "true" }), "Phones plugged in"),
+        h("div", { class: "s" }, "Off. Turn it on to test on an iPhone or Android phone that is plugged in.")),
+      h("span", { class: "s" }, "Off ", h("button", { type: "button", class: "btn sm", onclick: allowPhones }, "Turn on…")))];
   }
   const out = [];
   for (const p of phones || []) {

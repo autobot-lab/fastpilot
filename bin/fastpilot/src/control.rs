@@ -243,7 +243,7 @@ pub async fn installed(platform: &str) -> Result<Vec<(String, String)>, Fail> {
         }
         "ios" => {
             let not_running = || fail("device_not_running", "No iPhone simulator is running. Start it from Device, then ask again.");
-            let out = tokio::process::Command::new("xcrun").args(["simctl", "listapps", "booted"]).stdin(std::process::Stdio::null()).output().await.map_err(|_| fail("xcode_missing", "Install Xcode from the App Store, then say “look again”."))?;
+            let out = fastpilot_ios::xcode::command("xcrun").args(["simctl", "listapps", "booted"]).stdin(std::process::Stdio::null()).output().await.map_err(|_| fail("xcode_missing", "Install Xcode from the App Store, then say “look again”."))?;
             if !out.status.success() {
                 return Err(not_running());
             }

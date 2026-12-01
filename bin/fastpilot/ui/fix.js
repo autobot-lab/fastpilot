@@ -198,7 +198,7 @@ function section() {
     const busy = !!(fixData.job && fixData.job.state === "running");
     for (const l of fixData.lines || []) body.push(...lineRows(l, busy));
     // E17: each paired iPhone with its "Set up this iPhone" card.
-    if (phoneData && window.IphoneSetup) body.push(...IphoneSetup.rows(phoneData.phones, phoneData.off && (phoneData.phones || []).length > 0));
+    if (phoneData && window.IphoneSetup) body.push(...IphoneSetup.rows(phoneData.phones, phoneData.off));
     body.push(autostartRow());
     if (fixData.job) body.push(jobPanel(fixData.job));
   }
@@ -210,6 +210,7 @@ function section() {
 
 // Each time the Device page draws (also after Check again), the offers are read again.
 window.addEventListener("iphone-setup-toggle", () => redraw());
+window.addEventListener("iphone-setup-reload", () => loadFix());
 
 PAGES.deviceFix = () => {
   if (!fixBusy) loadFix();

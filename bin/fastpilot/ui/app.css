@@ -1013,6 +1013,12 @@ body:not(.on-chat) .body{max-width:956px;width:100%;margin:0 auto;padding-top:8p
 .sc .fld{display:flex;gap:8px;margin-top:6px}
 .sc .fld .in{flex:1;height:38px;border:1px solid var(--ctl);border-radius:10px;padding:0 12px;font-size:13px}
 .sc .hint{margin:8px 0 0;justify-content:flex-start;padding:6px 10px;border-radius:9px;background:#fff6e0;border:1px solid #e8c978;color:#5a4300;font-size:13px;width:max-content;max-width:100%}
+.rc-dlg{border:1.5px solid var(--bad);border-radius:14px;max-width:560px}
+.rc-dlg .rh{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.rc-dlg .rh .ico{width:32px;height:32px;border-radius:9px;background:var(--bad-soft);color:var(--bad);display:grid;place-items:center;flex:none}
+.rc-dlg .rh h2{margin:0;font:600 16px var(--display)}
+.rc-dlg .rh .pl{margin-left:auto;font:600 12px var(--sans);color:var(--bad);background:var(--bad-soft);border-radius:999px;padding:2px 10px}
+.btn.risk{border:1px solid var(--bad);color:var(--bad);background:#fff}
 .frozen{display:flex;align-items:center;gap:10px;background:#fff;border:1px solid var(--line2);border-radius:12px;padding:9px 12px 9px 14px;max-width:640px;font-size:14px;margin:8px 0}
 .frozen .rt{flex:1;color:var(--muted)}
 .frozen .rt b{color:var(--ink);font-weight:600}

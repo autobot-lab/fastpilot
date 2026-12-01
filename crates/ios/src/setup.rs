@@ -440,6 +440,10 @@ pub fn checklist(d: &DeviceFacts, h: &HostFacts, chosen: Option<&str>, now: Syst
         Step { button: button("Open App Store", "open_app_store", true), ..step(1, XCODE, State::Todo, "Install Xcode from the App Store. It is a big download. If the App Store says it needs a newer macOS, update macOS first.") }
     } else if h.sdk.is_none() {
         step(1, XCODE, State::Todo, format!("{xcode_name} has no iPhone platform yet. Open Xcode once and let it finish installing."))
+    } else if let Some(x) = (!sdk_ok).then(|| crate::xcode::newer_for(&h.xcodes, &d.os_version, h.xcode.as_deref())).flatten() {
+        // F3: a newer Xcode is here; fastpilot uses it for its own commands (DEVELOPER_DIR).
+        let label = format!("Use Xcode {}", x.version);
+        Step { button: Some(Button { label, action: "use_xcode", opens: false }), ..step(1, XCODE, State::Todo, format!("Xcode {} is installed on this Mac, but {xcode_name} is in use.", x.version)) }
     } else if !sdk_ok && major(&d.os_version).is_some() {
         Step {
             button: button("Open App Store", "open_app_store", true),
@@ -702,6 +706,18 @@ mod tests {
         let mut waiting = checklist(&phone(), &mac(), None, at(0));
         with_app(&mut waiting, "Motmaina", "com.motmaina.customer");
         assert_eq!(waiting.steps[5].state, State::Waiting, "an app is used only once the helper is there");
+    }
+
+    #[test]
+    fn a_newer_xcode_on_the_mac_is_one_click() {
+        let x27 = crate::xcode::Installed { path: "/Applications/Xcode-27.1.app".into(), version: "27.1".into(), sdk: Some("27.1".into()) };
+        let x16 = crate::xcode::Installed { path: "/Applications/Xcode.app".into(), version: "16.1".into(), sdk: Some("18.1".into()) };
+        let both = HostFacts { xcodes: vec![x27.clone(), x16.clone()], ..mac() };
+        let c = checklist(&phone(), &both, None, at(0));
+        assert_eq!((c.steps[0].state, c.steps[0].text.as_str()), (State::Todo, "Xcode 27.1 is installed on this Mac, but Xcode 16.1 is in use."));
+        assert_eq!(c.steps[0].button.as_ref().map(|b| (b.label.as_str(), b.action, b.opens)), Some(("Use Xcode 27.1", "use_xcode", false)));
+        let only_old = HostFacts { xcodes: vec![x16], ..mac() };
+        assert_eq!(checklist(&phone(), &only_old, None, at(0)).steps[0].button.as_ref().map(|b| b.action), Some("open_app_store"));
     }
 
     #[test]

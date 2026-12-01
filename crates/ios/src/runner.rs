@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -92,7 +92,7 @@ impl Spawned {
 /// `TEST_RUNNER_*` environment for the runner; output tails are kept for error messages.
 /// Device runners only: the child dies with its handle (a failed start or the session's end).
 pub fn spawn(xctestrun: &Path, udid: &str, env: &[(String, String)]) -> std::io::Result<Spawned> {
-    let mut cmd = Command::new("xcodebuild");
+    let mut cmd = crate::xcode::command("xcodebuild");
     cmd.arg("test-without-building").arg("-xctestrun").arg(xctestrun).args(["-destination", &format!("id={udid}")]);
     for (k, v) in env {
         cmd.env(format!("TEST_RUNNER_{k}"), v);
