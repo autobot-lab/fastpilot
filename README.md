@@ -118,9 +118,9 @@ Shows whether Chrome, Android, and iOS are ready, with a ✓ or the reason why n
   first (the card asks).
 - Only web? Chrome is enough.
 
-<img src="docs/images/18-device.png" width="730" alt="The Set up this iPhone card on the Device page, for an example iPhone (Sam's iPhone, iOS 27.2.1): 4 of 6 steps done. Xcode 27.2 can test iOS 27.2, the iPhone trusts this Mac, Developer Mode is on, and an Apple ID is signed in, each with a check mark. Step 5, fastpilot helper on the iPhone, has an Install helper on iPhone button; step 6, App to test, waits.">
+<img src="docs/images/18-device.png" width="768" alt="The iPhone row on the Device page for an example iPhone (Sam's iPhone, iOS 27.2.1, tagged Not set up) with its Set up this iPhone card open: 4 of 6 steps done. Xcode 27.2 can test iOS 27.2, the iPhone trusts this Mac, Developer Mode is on, and an Apple ID is signed in, each with a check mark. Step 5, fastpilot helper on the iPhone, has an Install helper on iPhone button; step 6, App to test, waits."">
 
-<img src="docs/images/20-iphone-apps.png" width="730" alt="The same card after the helper is installed: 5 of 6 steps done, and step 6 lists the apps on the iPhone (Example Notes, Example Shop) with a search box, to pick the one to test.">
+<img src="docs/images/20-iphone-apps.png" width="768" alt="The same card after the helper is installed: 5 of 6 steps done, and step 6 lists the apps on the iPhone (Example Notes, Example Shop) with a search box, to pick the one to test.">
 
 ### 2. AI model and passwords: **Settings**
 - **AI model:** Claude Code is used by default, with your own sign-in and no API key. Under
