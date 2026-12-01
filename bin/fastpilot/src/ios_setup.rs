@@ -63,7 +63,7 @@ fn stamp(xcode: &str) -> String {
     format!("fastpilot {} · {}", env!("CARGO_PKG_VERSION"), xcode.lines().collect::<Vec<_>>().join(" "))
 }
 
-fn write_sources(src: &Path) -> Res<()> {
+pub(crate) fn write_sources(src: &Path) -> Res<()> {
     let _ = std::fs::remove_dir_all(src);
     for (rel, text) in SOURCES {
         let path = src.join(rel);

@@ -95,12 +95,15 @@ pub fn parse_profile(bytes: &[u8], app: &str) -> Option<Profile> {
     Some(Profile { expires, devices, team, app: app.to_owned() })
 }
 
-/// Device build of the runner (`ios-runner/build.sh --device`), overridable with
-/// `FASTPILOT_IOS_RUNNER_DEVICE`.
+/// Device build of the runner: `FASTPILOT_IOS_RUNNER_DEVICE`, else a checkout's
+/// `ios-runner/build-device` (`build.sh --device`) when this binary was built from one and it is
+/// there, else the one Install helper builds (`~/.fastpilot/ios/build-device`, E17). Before E17 it
+/// was only the checkout's path, which an npm install does not have.
 pub fn device_build_dir() -> PathBuf {
-    fastpilot_core::config::var_os("FASTPILOT_IOS_RUNNER_DEVICE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ios-runner/build-device")))
+    fastpilot_core::config::var_os("FASTPILOT_IOS_RUNNER_DEVICE").map(PathBuf::from).unwrap_or_else(|| {
+        let checkout = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ios-runner/build-device"));
+        if crate::runner::pick_xctestrun(&checkout.join("Build/Products"), crate::runner::Target::Device).is_some() { checkout } else { crate::setup::build_dir() }
+    })
 }
 
 /// Profiles of the built runner apps (the demo is never part of a device build).
@@ -252,6 +255,11 @@ async fn run(cmd: &str, args: &[&str]) -> Option<String> {
 /// `devicectl ... -j <tmp>`: its JSON goes to a file, not stdout. Bounded at 15 s (callers
 /// run inside the 240 s runner deadline); without JSON the error carries devicectl's stderr.
 pub async fn devicectl_json(args: &[&str]) -> Result<Value, String> {
+    devicectl_json_within(args, 15).await
+}
+
+/// `devicectl_json` with its own bound (an install takes minutes).
+pub async fn devicectl_json_within(args: &[&str], secs: u64) -> Result<Value, String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("fastpilot-devicectl-{}-{n}.json", std::process::id()));
@@ -260,14 +268,14 @@ pub async fn devicectl_json(args: &[&str]) -> Result<Value, String> {
     full.extend_from_slice(args);
     full.extend_from_slice(&["-j", &p]);
     let run = Command::new("xcrun").args(&full).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true).output();
-    let out = tokio::time::timeout(Duration::from_secs(15), run).await;
+    let out = tokio::time::timeout(Duration::from_secs(secs), run).await;
     let v = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let _ = std::fs::remove_file(&path);
     match (out, v) {
         (Ok(Ok(_)), Some(v)) => Ok(v),
         (Ok(Ok(o)), None) => Err(format!("devicectl {} failed ({}): {}", args.join(" "), o.status, String::from_utf8_lossy(&o.stderr).trim())),
         (Ok(Err(e)), _) => Err(format!("xcrun devicectl: {e}")),
-        (Err(_), _) => Err(format!("devicectl {} took longer than 15 s", args.join(" "))),
+        (Err(_), _) => Err(format!("devicectl {} took longer than {secs} s", args.join(" "))),
     }
 }
 

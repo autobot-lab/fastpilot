@@ -63,15 +63,30 @@ function stepEl(c, s, onDone) {
       },
     }, s.button.label, s.button.opens ? " ↗" : "");
   }
+  // A problem's full message (home folder as ~), for a ticket or a chat.
+  const copy = s.details ? h("button", { type: "button", class: "btn sm", onclick: async () => {
+    try { await navigator.clipboard.writeText(s.details); } catch (_) { toast("Could not copy."); return; }
+    copy.textContent = "Copied";
+    setTimeout(() => { copy.textContent = "Copy details"; }, 2000);
+  } }, "Copy details") : null;
   return h("li", { class: "st " + s.state },
     h("span", { class: "g", role: "img", "aria-label": `Step ${s.n}: ${SAY[s.state] || s.state}` }, glyph),
     h("div", { class: "tx" },
       h("b", {}, s.title),
-      h("p", { class: s.why ? "why" : null }, s.why ? [h("b", {}, s.why), " "] : null, s.text),
+      h("p", { class: s.why ? "why" : null }, s.why ? [h("b", {}, s.why), " "] : null, s.text,
+        s.since_ms ? [" ", h("span", { class: "tm", "data-since": String(s.since_ms), "aria-hidden": "true" }, clock(s.since_ms))] : null),
       s.hint ? h("p", { class: "hint-l" }, s.hint) : null,
       s.teams && s.teams.length ? teamList(c, s) : null),
-    btn ? h("div", { class: "act" }, btn) : null);
+    btn || copy ? h("div", { class: "act" }, btn, copy) : null);
 }
+
+// "1:42" since a working line started; the page ticks it every second (announced only when the
+// line changes, not each second).
+function clock(since) {
+  const s = Math.max(0, Math.floor((Date.now() - since) / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+setInterval(() => document.querySelectorAll(".sc .tm[data-since]").forEach((t) => { t.textContent = clock(Number(t.dataset.since)); }), 1000);
 
 function body(c, onDone) {
   const pill = c.ready ? h("span", { class: "pill dn" }, "Ready") : h("span", { class: "pill" }, `${c.done} of ${c.steps.length} done`);
