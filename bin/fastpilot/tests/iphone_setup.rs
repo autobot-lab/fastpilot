@@ -344,9 +344,13 @@ async fn a_session_on_the_phone_names_the_steps_not_commands() {
     for word in TERMINAL {
         assert!(!text.contains(word), "{word}: {text}");
     }
-    // The device list says the same, without "tunnel disconnected" (an idle connection).
+    // The device list says the same, without "tunnel disconnected" (an idle connection). Only the
+    // iPhone's own line: the Android line may name an adb SSH tunnel (the release gate runs with
+    // FASTPILOT_ADB_SERVER=127.0.0.1:1, which this test keeps so it never reaches a real adb).
     let (_, list) = call(json!({ "action": "devices" })).await;
-    assert!(list.contains(&format!("setup needed: the iPhone {UDID}")) && !list.contains("tunnel") && !list.contains("ios doctor"), "{list}");
+    let phone: Vec<&str> = list.lines().filter(|l| l.contains(UDID)).collect();
+    assert!(!phone.is_empty() && phone.iter().any(|l| l.contains(&format!("setup needed: the iPhone {UDID}"))), "{list}");
+    assert!(phone.iter().all(|l| !l.contains("tunnel")) && !list.contains("ios doctor"), "{list}");
     assert!(!calls(&fake).contains("xcodebuild test"), "nothing was started on the phone: {}", calls(&fake));
     client.cancel().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&home);
