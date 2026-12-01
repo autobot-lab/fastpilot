@@ -3361,9 +3361,11 @@ pub fn card_agent(id: &str) -> Option<String> {
 
 /// E17: the phone of setup card `id` is ready (the person picked the app on it). The card shows
 /// `line`; then Chat goes on with the request that asked for the phone: the person's own message
-/// before the card, sent again after `ready` (it shows as their message). Once per card; `false`
-/// when nothing was sent (no such message, or an answer is running).
-pub fn iphone_ready(id: &str, line: &str, ready: &str) -> Res<bool> {
+/// before the card, sent again exactly as they wrote it. Security M-E17: nothing else goes into
+/// that message (an app's or a phone's name is not the person's words, and "own words" checks read
+/// it); the bot learns the phone and app from the agent's prompt. Once per card; `false` when
+/// nothing was sent (no such message, or an answer is running).
+pub fn iphone_ready(id: &str, line: &str) -> Res<bool> {
     let key = card_chat(id).ok_or("This chat is not there any more.")?;
     let (agent, original, first) = {
         let c = chat_of(&key);
@@ -3379,8 +3381,7 @@ pub fn iphone_ready(id: &str, line: &str, ready: &str) -> Res<bool> {
         p.note = Some(line.to_owned());
     });
     let Some(original) = original else { return Ok(false) };
-    let text: String = format!("{ready} Continue with my earlier request: {original}").chars().take(4000).collect();
-    Ok(send(&agent, Some(&key), &text).is_ok())
+    Ok(send(&agent, Some(&key), &original).is_ok())
 }
 
 /// E17: the "Set up this iPhone" card for phone `udid` (its lines come live from `/api/ios/setup`,

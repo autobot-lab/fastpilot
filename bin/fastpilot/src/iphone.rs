@@ -195,7 +195,7 @@ async fn pick_app(udid: &str, phone: &str, bundle: &str, agent: &str, card: Opti
         line.push_str(&format!(" Added {} as an iPhone app. Your website app is unchanged.", app.name));
     }
     let continued = match card {
-        Some(id) => crate::chat::iphone_ready(id, &line, &format!("{phone} is ready for tests with {} ({bundle}).", app.name)).unwrap_or(false),
+        Some(id) => crate::chat::iphone_ready(id, &line).unwrap_or(false),
         None => false,
     };
     Ok((line, continued))
