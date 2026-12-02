@@ -705,3 +705,53 @@ fn the_device_page_says_when_no_iphone_is_found_or_it_stopped_answering() {
     drop(ui);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// E17-T1 (v0.7.6): an app fastpilot named "Your website" (a local address) that is not on the
+/// phone showed "Your isn't on this iPhone." The card now names the app only with the name it
+/// has ("Motmaina web-stg isn't on this iPhone…") and says "Install your app on this iPhone…" for
+/// a name fastpilot made up; Best match is unchanged.
+#[test]
+fn the_app_picker_names_a_missing_app_by_its_whole_name() {
+    if !no_checkout_build() {
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("fdd-device-e17-t1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let (path, fake) = fakes(&home);
+    std::fs::write(fake.join("sdk"), "27.1\n").expect("sdk");
+    std::fs::write(fake.join("xcode"), "27.1").expect("xcode");
+    std::fs::write(fake.join("teams.plist"), TEAMS_ONE).expect("teams");
+    // The phone has neither Motmaina nor the local website's app.
+    std::fs::write(fake.join("apps.json"), r#"{"info":{"outcome":"success"},"result":{"apps":[{"bundleIdentifier":"com.tokopedia.tkpd","name":"Tokopedia"}]}}"#).expect("apps");
+    helper_built(&home);
+    let ui = start(&home, &path, &fake);
+    let make = |name: &str, app: &str| {
+        // The app as the Add app dialog makes it (fastpilot names it from the address).
+        let (st, out) = request(&ui, "POST", "/api/apps", &json!({ "action": "add", "name": "", "targets": { "web": app } }).to_string());
+        assert_eq!(st, 200, "{out}");
+        let body = json!({ "action": "create", "agent": { "id": "", "name": name, "job": "Tests it.", "devices": ["web"], "app": app, "instructions": [], "blocked": [], "provider": null, "model": null, "skills": [] } });
+        let (st, out) = request(&ui, "POST", "/api/agents", &body.to_string());
+        assert_eq!(st, 200, "{out}");
+        json_of(&out)["agent"]["id"].as_str().expect("agent id").to_owned()
+    };
+    let local = make("Tolong apps mobile QA", "http://127.0.0.1:3000/");
+    let motmaina = make("Motmaina QA", "https://web-stg.motmaina.com/ar/");
+    let apps = |agent: &str| json_of(&request(&ui, "GET", &format!("/api/ios/apps?udid={UDID}&agent={agent}"), "").1);
+
+    let names = json_of(&request(&ui, "GET", "/api/apps", "").1).to_string();
+    assert!(names.contains("\"Your website\"") && names.contains("\"Motmaina web-stg\""), "fastpilot's own names: {names}");
+    let v = apps(&local);
+    assert_eq!((v["best"].is_null(), v["missing"].is_null(), v["install_hint"].as_bool()), (true, true, Some(true)), "no made-up name: {v}");
+    assert!(!v.to_string().contains("\"Your\"") && !v.to_string().contains("Tolong"), "{v}");
+    let v = apps(&motmaina);
+    assert_eq!((v["best"].is_null(), v["missing"].as_str(), v["install_hint"].as_bool()), (true, Some("Motmaina web-stg"), Some(false)), "the whole name: {v}");
+    // My tester (no app, nothing to look for): no line at all.
+    let v = apps("default");
+    assert_eq!((v["missing"].is_null(), v["install_hint"].as_bool()), (true, Some(false)), "{v}");
+    // The page's two sentences.
+    let (_, js) = request(&ui, "GET", "/assets/iphone.js", "");
+    assert!(js.contains("isn't on this iPhone. Install it (App Store or TestFlight), then it shows here.") && js.contains("Install your app on this iPhone (App Store or TestFlight), then it shows here."), "page text");
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&home);
+}
