@@ -90,7 +90,8 @@ function picker(c, ctx, onDone) {
         a.bundle === st.data.best ? h("span", { class: "tagm" }, "Best match") : null))));
     notesBox.replaceChildren(
       q && !shown.length ? h("p", { class: "s" }, `No app called "${st.query.trim()}" on this iPhone. Check the spelling, or install the app on the iPhone first.`)
-        : !q && st.data.missing && !st.data.best ? h("p", { class: "s" }, `${st.data.missing} isn't on this iPhone. Install it (App Store or TestFlight), then it shows here.`) : "");
+        : !q && st.data.missing && !st.data.best ? h("p", { class: "s" }, `${st.data.missing} isn't on this iPhone. Install it (App Store or TestFlight), then it shows here.`)
+        : !q && st.data.install_hint && !st.data.best ? h("p", { class: "s" }, "Install your app on this iPhone (App Store or TestFlight), then it shows here.") : "");
   };
   const search = h("input", { type: "search", class: "srch-in", placeholder: "Search apps on this iPhone", "aria-label": "Search apps on this iPhone", value: st.query,
     oninput: (e) => { st.query = e.target.value; fill(); } });
