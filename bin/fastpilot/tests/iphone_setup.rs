@@ -580,6 +580,102 @@ fn the_app_comes_from_the_phone_and_chat_goes_on() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// E17-T2 (v0.7.6, FastTest 9673-9677): picking the app in Chat's "Set up this iPhone" card makes
+/// the phone ready and the server sends the request again, and the open Chat page shows that
+/// without a reload: the message again, "Working", then the new answer. Before, the page kept
+/// showing the first answer (it read the chat again only while it worked). Driven by fastpilot in
+/// Chrome; skips without Chrome.
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_goes_on_in_view_after_the_app_is_picked_in_the_card() {
+    use rmcp::ServiceExt;
+    use rmcp::model::CallToolRequestParams;
+    use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
+    if !no_checkout_build() {
+        return;
+    }
+    if !["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"].iter().any(|p| Path::new(p).exists()) {
+        return eprintln!("skipping: no Chrome");
+    }
+    let home = std::env::temp_dir().join(format!("fastdev-e17t2-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    let (path, fake) = fakes(&home);
+    std::fs::write(fake.join("sdk"), "27.1\n").expect("sdk");
+    std::fs::write(fake.join("xcode"), "27.1").expect("xcode");
+    std::fs::write(fake.join("teams.plist"), TEAMS_ONE).expect("teams");
+    helper_built(&home);
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fastpilot"))
+        .args(["ui", "--no-open"])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("PATH", &path)
+        .env("FAKE", &fake)
+        .env("FASTPILOT_DIR", home.join("project-fastpilot"))
+        .env("FASTPILOT_KEYSTORE", "file")
+        .env("FASTPILOT_LIVE_DIR", home.join("live"))
+        .env("FASTPILOT_CLAUDE", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-claude-chat/claude"))
+        .env("FAKE_CHAT_IPHONE", UDID)
+        .env("FAKE_CHAT_DELAY_MS", "2500")
+        .env_remove("FASTPILOT_CONFIG")
+        .env_remove("FASTPILOT_ALLOW_PHYSICAL_DEVICES")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("ui");
+    let mut link = String::new();
+    BufReader::new(child.stdout.take().expect("stdout")).read_line(&mut link).expect("link");
+    let _ui = Ui { child, port: 0, cookie: String::new() };
+    let viewer = home.join("viewer");
+    std::fs::create_dir_all(&viewer).expect("viewer");
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fastpilot")).configure(move |c| {
+        c.arg("mcp").env("FASTPILOT_ALLOW_EVAL_SCRIPT", "true").current_dir(ROOT).env("HOME", &viewer).env("FASTPILOT_LIVE_DIR", viewer.join("live")).env_remove("FASTPILOT_CONFIG").env_remove("FASTPILOT_BLOCK_ACTIONS");
+    });
+    let client = ().serve(TokioChildProcess::new(cmd).expect("spawn")).await.expect("initialize");
+    let run = |flow: String| {
+        let client = client.peer().clone();
+        async move {
+            let r = client.call_tool(CallToolRequestParams::new("run_flow").with_arguments(json!({ "flow": flow, "session": "viewer" }).as_object().cloned().unwrap_or_default())).await.expect("call");
+            let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<Vec<_>>().join("\n");
+            assert!(r.is_error != Some(true), "{text}");
+            text
+        }
+    };
+    let eval = |js: &str| run(format!("- evalScript: {}\n", serde_json::to_string(js).expect("js")));
+    let until = |js: &'static str, want: &'static str, secs: u64| {
+        let eval = &eval;
+        async move {
+            let end = Instant::now() + Duration::from_secs(secs);
+            loop {
+                let out = eval(js).await;
+                let got = out.lines().find_map(|l| l.rsplit_once(" = ").map(|(_, v)| v.trim().trim_matches('"').to_owned())).unwrap_or_default();
+                if got == want {
+                    return;
+                }
+                assert!(Instant::now() < end, "{js}: {got} (want {want})");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+    let r = client.peer().call_tool(CallToolRequestParams::new("run_flow").with_arguments(json!({ "flow": format!("- session: {{ start: viewer, platform: web, target: \"{}\" }}\n", link.trim()) }).as_object().cloned().unwrap_or_default())).await.expect("start");
+    assert!(r.is_error != Some(true), "{:?}", r.content);
+    eval("location.hash = '#/agents/default/chat', 'ok'").await;
+    until("String(!!document.getElementById('chat-input'))", "true", 15).await;
+    run("- inputText: { into: { role: textfield }, text: \"check my real device\" }\n".into()).await;
+    eval("document.getElementById('chat-send').click(), 'ok'").await;
+    // The first answer ends with the card; line 6 lists the apps on the phone.
+    until("String(!!document.querySelector('.iphone-card input[value=\"com.tokopedia.tkpd\"]') && !(chatData && chatData.busy))", "true", 30).await;
+    until("String(document.querySelectorAll('.msg.me').length)", "1", 2).await;
+    eval("(() => { const i = document.querySelector('.iphone-card input[value=\"com.tokopedia.tkpd\"]'); i.click(); return 'ok'; })()").await;
+    eval("(() => { [...document.querySelectorAll('.iphone-card button')].find((b) => b.textContent === 'Use Tokopedia').click(); return 'ok'; })()").await;
+    // Without a reload: the request again, Working, then the new answer.
+    until("String(document.querySelectorAll('.msg.me').length)", "2", 10).await;
+    until("String(!!document.querySelector('.msg.bot .working'))", "true", 5).await;
+    until("String(!(chatData && chatData.busy) && document.querySelectorAll('.msg.bot').length === 2)", "true", 30).await;
+    let _ = client.peer().call_tool(CallToolRequestParams::new("session").with_arguments(json!({ "action": "stop", "id": "viewer" }).as_object().cloned().unwrap_or_default())).await;
+    client.cancel().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A second Xcode in ~/Applications, as the App Store or a download leaves it.
 fn second_xcode(home: &Path, version: &str) -> std::path::PathBuf {
     let app = home.join(format!("Applications/Xcode-{version}.app"));

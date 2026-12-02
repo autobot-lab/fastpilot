@@ -64,6 +64,8 @@ function picker(c, ctx, onDone) {
       const r = await act(c.udid, "pick_app", { bundle, agent: ctx.agent || "", card: ctx.cardId || null });
       toast(r.ok, true);
       ctx.changing = false;
+      // E17-T2: the server sent the request that asked for the phone again: Chat shows it working.
+      if (r.continued && ctx.onContinue) ctx.onContinue();
     } catch (e) { toast(e.message); }
     if (btn) btn.disabled = false;
     onDone();
@@ -220,11 +222,12 @@ async function poll() {
   timer = setTimeout(poll, EVERY);
 }
 
-// The card for phone `udid`, live while it is on screen. `opts`: the agent it picks the app for, and
-// the Chat card it is (Chat goes on with the request once the phone is ready).
+// The card for phone `udid`, live while it is on screen. `opts`: the agent it picks the app for, the
+// Chat card it is (Chat goes on with the request once the phone is ready), and `onContinue`, called
+// when it did.
 function card(udid, opts) {
   const el = h("section", { class: "sc", "aria-label": "Set up this iPhone", "data-udid": udid });
-  const entry = { el, udid, draw: null, agent: (opts || {}).agent || "", cardId: (opts || {}).card || null, changing: false, pick: { data: null, loading: false, query: "", sel: null, more: false, typed: "" } };
+  const entry = { el, udid, draw: null, agent: (opts || {}).agent || "", cardId: (opts || {}).card || null, onContinue: (opts || {}).onContinue || null, changing: false, pick: { data: null, loading: false, query: "", sel: null, more: false, typed: "" } };
   let drawn = null;
   entry.draw = (force) => {
     const c = last.get(udid);

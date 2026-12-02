@@ -1793,7 +1793,7 @@ function iphoneCard(p) {
     return h("div", { class: "prop iphone-old", "data-pid": String(p.id) },
       IphoneSetup.folded(() => document.querySelector(`.prop[data-pid="${iphoneLive}"]`)?.scrollIntoView({ block: "center" })));
   }
-  return h("div", { class: "prop iphone-card", "data-pid": String(p.id) }, IphoneSetup.card(p.udid, { agent: chatAgent, card: p.id }),
+  return h("div", { class: "prop iphone-card", "data-pid": String(p.id) }, IphoneSetup.card(p.udid, { agent: chatAgent, card: p.id, onContinue: () => { chatSig = ""; loadChat(); } }),
     p.note ? h("div", { class: "res", role: "status" }, h("span", { class: "rk", "aria-hidden": "true" }, icon("check", "sm")), h("span", { class: "rt" }, p.note)) : null);
 }
 
