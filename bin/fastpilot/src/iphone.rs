@@ -199,14 +199,24 @@ async fn phone_apps(udid: &str, fresh: bool) -> Result<Vec<setup::PhoneApp>, Str
     Ok(list)
 }
 
-/// The name the agent's app goes by, for `Best match` (its app, else the agent's own name).
-fn wanted_name(agent: &str) -> String {
+/// What the agent's app goes by: the text `Best match` looks for (its app's name, else the agent's
+/// own name), the name the card may show when the app is not on the phone (a name the person
+/// gave the app; never the agent's name or a default like "Your website"), and whether it has
+/// an app at all.
+fn wanted(agent: &str) -> (String, Option<String>, bool) {
     let a = crate::agents::get_or_default(agent);
-    crate::agents::app_of(&a).map(|x| x.name).unwrap_or(a.name)
+    match crate::agents::app_of(&a) {
+        Some(x) => {
+            let shown = (!setup::is_default_app_name(&x.name)).then(|| x.name.clone());
+            (x.name, shown, true)
+        }
+        None => (a.name, None, false),
+    }
 }
 
 /// `GET /api/ios/apps?udid=&agent=`: the apps on a listed phone whose line 6 is open, by name, with
-/// the one matching the agent's app (`best`), else the name looked for (`missing`). Shown only:
+/// the one matching the agent's app (`best`), else the app's own name (`missing`) or, for a name
+/// fastpilot made up, `install_hint`. Shown only:
 /// nothing about the phone's other apps is stored.
 pub async fn api_apps(axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
     let udid = q.get("udid").map(String::as_str).unwrap_or("");
@@ -217,8 +227,13 @@ pub async fn api_apps(axum::extract::Query(q): axum::extract::Query<std::collect
     }
     match phone_apps(udid, false).await {
         Ok(apps) => {
-            let (best, missing) = setup::best_match(&apps, &wanted_name(q.get("agent").map(String::as_str).unwrap_or("")));
-            axum::Json(json!({ "apps": apps, "best": best.map(|b| b.bundle.clone()), "missing": missing })).into_response()
+            let (look, shown, has_app) = wanted(q.get("agent").map(String::as_str).unwrap_or(""));
+            let (best, not_found) = setup::best_match(&apps, &look);
+            // E17-T1: "Motmaina web-stg isn't on this iPhone…" with the whole name, or "Install your
+            // app…" when its name is one fastpilot made up; nothing when there is nothing to match.
+            let missing = if not_found { shown.clone() } else { None };
+            let install_hint = best.is_none() && missing.is_none() && (not_found || (has_app && shown.is_none()));
+            axum::Json(json!({ "apps": apps, "best": best.map(|b| b.bundle.clone()), "missing": missing, "install_hint": install_hint })).into_response()
         }
         Err(e) => refuse(StatusCode::CONFLICT, &e),
     }

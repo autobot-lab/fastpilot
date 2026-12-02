@@ -199,25 +199,37 @@ pub fn parse_apps(v: &serde_json::Value) -> Vec<PhoneApp> {
 
 /// Words in an app's name that say which app it is ("Motmaina web-stg" → "motmaina").
 fn key_words(name: &str) -> Vec<String> {
-    const COMMON: &[&str] = &["staging", "stage", "test", "tests", "testing", "app", "apps", "web", "site", "website", "mobile", "demo", "prod", "production", "beta", "dev", "the", "and", "for", "ios", "iphone", "android", "customer", "admin", "tester", "testers", "agent", "check", "checks", "regression"];
+    const COMMON: &[&str] = &["staging", "stage", "test", "tests", "testing", "app", "apps", "web", "site", "website", "mobile", "demo", "prod", "production", "beta", "dev", "the", "and", "for", "ios", "iphone", "android", "customer", "admin", "tester", "testers", "agent", "check", "checks", "regression", "your", "local", "page"];
     name.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).filter(|w| w.chars().count() >= 4 && !COMMON.contains(&w.as_str())).collect()
 }
 
-/// The phone app whose name matches the agent's app (`Best match`), and else the word looked for,
-/// so the card can say "Motmaina isn't on this iPhone".
-pub fn best_match<'a>(apps: &'a [PhoneApp], wanted: &str) -> (Option<&'a PhoneApp>, Option<String>) {
+/// The phone app whose name matches the agent's app (`Best match`), and whether there was a
+/// name to look for and nothing matched. E17-T1: the card never builds a name from one guessed
+/// word ("Your website" became "Your isn't on this iPhone"); the caller says which name it shows.
+pub fn best_match<'a>(apps: &'a [PhoneApp], wanted: &str) -> (Option<&'a PhoneApp>, bool) {
     let words = key_words(wanted);
-    let Some(first) = words.first() else { return (None, None) };
+    if words.is_empty() {
+        return (None, false);
+    }
     let names = |a: &PhoneApp| a.name.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).collect::<Vec<_>>();
     let exact = apps.iter().find(|a| names(a).iter().any(|n| words.contains(n)));
     let within = || apps.iter().find(|a| words.iter().any(|w| a.name.to_lowercase().contains(w.as_str())));
     match exact.or_else(within) {
-        Some(a) => (Some(a), None),
-        None => {
-            let mut c = first.chars();
-            (None, Some(c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()))
-        }
+        Some(a) => (Some(a), false),
+        None => (None, true),
     }
+}
+
+/// Names fastpilot gives an app by itself (`apps::name_from`), which say nothing about the app on
+/// the phone: the card writes "your app" for them, never the name.
+pub fn is_default_app_name(name: &str) -> bool {
+    let base = name.trim();
+    // "Your website (2)": the same default made unique.
+    let base = match base.rsplit_once(" (") {
+        Some((b, n)) if n.ends_with(')') && n[..n.len() - 1].chars().all(|c| c.is_ascii_digit()) => b,
+        _ => base,
+    };
+    ["your website", "website", "local page", "app", "demo", "fastpilot demo"].contains(&base.to_lowercase().as_str())
 }
 
 /// Line 6 once an app is picked for this phone: done, and the phone is ready when 1–5 are.
@@ -759,8 +771,11 @@ mod tests {
         let apps = parse_apps(&v);
         assert_eq!(apps.iter().map(|a| (a.name.as_str(), a.bundle.as_str())).collect::<Vec<_>>(), vec![("Gojek", "com.gojek.app"), ("Motmaina", "com.motmaina.customer"), ("Tokopedia", "com.tokopedia.tkpd")]);
         assert_eq!(best_match(&apps, "Motmaina web-stg").0.map(|a| a.bundle.as_str()), Some("com.motmaina.customer"));
-        assert_eq!(best_match(&apps, "Shopee staging"), (None, Some("Shopee".to_owned())));
-        assert_eq!(best_match(&apps, "My app"), (None, None));
+        assert_eq!(best_match(&apps, "Shopee staging"), (None, true));
+        assert_eq!(best_match(&apps, "My app"), (None, false));
+        assert_eq!(best_match(&apps, "Your website"), (None, false), "no word to look for");
+        assert!(is_default_app_name("Your website") && is_default_app_name("your website (2)") && is_default_app_name("Demo") && is_default_app_name("Local page"));
+        assert!(!is_default_app_name("Motmaina web-stg") && !is_default_app_name("Your Shop") && !is_default_app_name("Demo shop"));
         let newer = HostFacts { xcode: Some("27.1".into()), sdk: Some("27.1".into()), teams: parse_teams(TEAMS_ONE.as_bytes()), profiles: vec![Profile { expires: at(7 * 86_400), devices: vec![], team: "T".into(), app: "FastpilotHost.app".into() }], ..mac() };
         let mut c = checklist(&phone(), &newer, None, at(0));
         assert_eq!((c.steps[5].state, c.steps[5].button.as_ref().map(|b| b.action)), (State::Todo, Some("pick_app")));
