@@ -403,7 +403,7 @@ name = "fastpilot"
 version = "0.7.6"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "fastpilot-android",
  "fastpilot-core",
  "fastpilot-ios",
@@ -428,7 +428,7 @@ name = "fastpilot-android"
 version = "0.7.6"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "fastpilot-core",
  "fastpilot-web",
  "serde_json",
@@ -443,7 +443,7 @@ version = "0.7.6"
 dependencies = [
  "aes-gcm",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures-util",
  "image",
  "libc",
@@ -464,7 +464,7 @@ name = "fastpilot-ios"
 version = "0.7.6"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "fastpilot-android",
  "fastpilot-core",
  "plist",
@@ -481,7 +481,7 @@ name = "fastpilot-mcp"
 version = "0.7.6"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "fastpilot-android",
  "fastpilot-core",
  "fastpilot-ios",
@@ -499,7 +499,7 @@ dependencies = [
 name = "fastpilot-memory"
 version = "0.7.6"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "fastpilot-core",
  "ring",
  "serde",
@@ -513,7 +513,7 @@ name = "fastpilot-web"
 version = "0.7.6"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "fastpilot-core",
  "futures-util",
  "serde_json",
