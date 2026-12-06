@@ -66,7 +66,7 @@ fn ended(id: &str, chat: &str, result: &str, line: String) {
     let (app, name) = lock(&SEEN).get(id).map(|s| (s.1.clone(), s.2.clone())).unwrap_or_default();
     let mut e = lock(&ENDED);
     e.retain(|x| x["id"] != id);
-    e.push(json!({ "id": id, "chat": chat, "app": app, "name": name, "result": result, "line": line }));
+    e.push(json!({ "id": id, "chat": chat, "app": app, "name": name, "result": result, "line": line, "ms": fastpilot_core::change::now_ms() }));
     let extra = e.len().saturating_sub(50);
     e.drain(..extra);
 }

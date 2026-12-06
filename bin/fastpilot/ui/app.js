@@ -1175,6 +1175,7 @@ async function openChat(send) {
 async function chatSend(text, typed = false) {
   const t = (text || "").trim();
   if (!t) return;
+  pwSince = Date.now();
   try {
     const body = { agent: chatAgent, message: t };
     if (chatId) body.chat = chatId; else body.new = true;
@@ -2281,6 +2282,8 @@ function showCode(a) {
 let pwAsks = [], pwEnded = [], pwTimer = null;
 const pwCards = new Map(); // ask id -> { el, input, submit }
 const pwSending = new Map(); // ask id -> line while the run has not answered
+const pwDone = new Set(); // asks answered or cancelled here: never drawn again
+let pwSince = 0; // lines of asks that ended before the person's last message are not shown
 const pwBox = h("div", { id: "pw-asks", class: "pw-asks" });
 const pwLi = h("li", { class: "msg bot pwli" }, pwBox);
 const pwMine = (chat) => !chat || chat === chatId;
@@ -2332,10 +2335,10 @@ function drawAsks() {
   for (const a of mine) {
     const c = pwCards.get(a.id);
     if (c) { pwUpdate(c, a); continue; }
-    if (pwSending.has(a.id)) continue;
+    if (pwSending.has(a.id) || pwDone.has(a.id)) continue;
     pwCards.set(a.id, pwCard(a));
   }
-  const lines = pwEnded.filter((e) => pwMine(e.chat));
+  const lines = pwEnded.filter((e) => pwMine(e.chat) && (e.ms || 0) >= pwSince);
   for (const id of [...pwSending.keys()]) if (lines.some((e) => e.id === id)) pwSending.delete(id);
   const kids = [...pwCards.values()].map((c) => c.el);
   pwBox.replaceChildren(...lines.map(pwLine), ...[...pwSending.values()].map((t) => pwResult(t, false)), ...kids.map((k) => h("div", { class: "pwrow" }, k)));
@@ -2399,6 +2402,7 @@ function pwCard(a) {
     try {
       await api("/api/asks", { action: "answer", id: a.id, value: input.value, remember });
       input.value = "";
+      pwDone.add(a.id);
       pwSending.set(a.id, user ? "User name sent." : "Password sent. Signing in…");
       pwCards.get(a.id)?.el.remove();
       pwCards.delete(a.id);
@@ -2415,6 +2419,7 @@ function pwCard(a) {
   input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); go(); } });
   const cancel = h("button", { type: "button", class: "btn pw-ghost", onclick: async () => {
     try { await api("/api/asks", { action: "cancel", id: a.id }); } catch (e) { toast(e.message); }
+    pwDone.add(a.id);
     pwCards.get(a.id)?.el.remove();
     pwCards.delete(a.id);
     pollAsks();
