@@ -1460,7 +1460,8 @@ async fn input_secret(d: &dyn Driver, step: &Step, ctx: &Ctx) -> Result<Option<S
     let mut asked: Vec<String> = Vec::new();
     for n in crate::dsl::var_names(text) {
         if !local.contains_key(&n) && crate::dsl::unsaved_password(&n) {
-            let a = crate::asks::ask(&n).map_err(Error::Flow)?;
+            let at = if d.platform() == Platform::Web { d.url_of(into).await } else { d.current_url().await };
+            let a = crate::asks::ask(&n, at.as_deref()).map_err(Error::Flow)?;
             asked.push(a.id);
             local.insert(n, a.value);
         }

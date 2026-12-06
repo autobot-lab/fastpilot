@@ -780,3 +780,112 @@ async fn try_again_keeps_the_box_and_the_queue_put_back_in_it() {
     let _ = call(&client, "session", json!({ "action": "stop", "id": "viewer" })).await;
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// PW1 PR 3 (v0.7.7, user request 9629): a check in Chat needs a password nobody saved for the app
+/// "Motmaina". One card in the chat asks for it (Done-when 1): "Enter the password for Motmaina",
+/// where it is typed, an amber "Waiting for you" pill, the saved user name ("Signing in as"), one
+/// masked field that takes focus, Remember on, the session's screen as the preview, and the shield
+/// line; no `TEST_PASSWORD` anywhere and no dialog. Submit stays off until something is typed;
+/// after it the run goes on and the card leaves one line, and the password is saved only now. A
+/// second ask, cancelled, leaves "Stopped: no password given." with Ask again. The value is never
+/// in /api/chat or History. Before, the run stopped and Chat showed "Set TEST_PASSWORD" dialogs.
+/// `PW1_SHOTS=<folder>` keeps screenshots of each state.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_card_asks_in_place_and_the_run_goes_on() {
+    if !chrome_available() {
+        return eprintln!("skipping: no Chrome");
+    }
+    let home = std::env::temp_dir().join(format!("fp-pw1-card-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let login = format!("file://{}/examples/demo/login.html", std::fs::canonicalize(ROOT).expect("root").display());
+    let (_ui, client) = open_ui(&home, &home.join("shop"), &[("FASTPILOT_DIR", ""), ("FASTPILOT_KEYSTORE", "file"), ("FAKE_CHAT_NO_RUN", ""), ("FAKE_CHAT_TARGET", &login)]).await;
+    let txt = |s: String| s.trim_matches('"').to_owned();
+    let shots = std::env::var("PW1_SHOTS").ok().map(std::path::PathBuf::from);
+    let shot = |name: &'static str| {
+        let (client, shots) = (&client, shots.clone());
+        async move {
+            let Some(dir) = shots else { return };
+            let res: CallToolResult = client.call_tool(CallToolRequestParams::new("screenshot").with_arguments(json!({ "session": "viewer" }).as_object().cloned().unwrap_or_default())).await.expect("screenshot");
+            use base64::Engine;
+            if let Some(img) = res.content.iter().find_map(|c| c.as_image()) {
+                std::fs::create_dir_all(&dir).expect("shots");
+                std::fs::write(dir.join(format!("{name}.jpg")), base64::engine::general_purpose::STANDARD.decode(&img.data).expect("jpeg")).expect("shot");
+            }
+        }
+    };
+    let api = |js: String| format!("(async () => JSON.stringify(await api({js})))()");
+    eval(&client, &api(format!("'/api/apps', {{ action: 'add', name: 'Motmaina', targets: {{ web: '{login}' }} }}"))).await;
+    eval(&client, &api("'/api/apps', { action: 'use', id: 'motmaina' }".into())).await;
+    eval(&client, &api("'/api/secrets', { action: 'set', app: 'motmaina', name: 'TEST_USER', value: 'a@b.com' }".into())).await;
+    eval(&client, "location.hash = '#/agents/default/chat', 'ok'").await;
+    see(&client, "What should I test?").await;
+    say(&client, "Check the login").await;
+
+    // The card, in place (Done-when 1).
+    until(&client, "String(!!document.querySelector('.pwc'))", "true", 30).await;
+    let part = |sel: &str| format!("document.querySelector('.pwc {sel}').textContent");
+    for (sel, want) in [
+        (".hd b", "Enter the password for Motmaina"),
+        (".hd small", "Typed only on this Mac's file login.html"),
+        (".pw-pill", "Waiting for youWaiting for your password for Motmaina"),
+        (".pw-as", "Signing in as a@b.comChange"),
+        (".pw-chk b", "Remember on this Mac"),
+        (".pw-chk .s", "fastpilot types it for this app's tests without asking again."),
+        (".ft .sh", "This password is not added to the chat."),
+    ] {
+        assert_eq!(txt(eval(&client, &part(sel)).await), want, "{sel}");
+    }
+    let field = txt(eval(&client, "(() => { const i = document.querySelector('.pwc .pw-in'); return [i.type, i.autocomplete, document.activeElement === i, document.querySelector('.pw-submit').getAttribute('aria-disabled'), document.body.innerText.includes('TEST_PASSWORD'), document.querySelectorAll('dialog[open]').length, !!document.querySelector('.pwc .pv')].join('|'); })()").await);
+    assert_eq!(field, "password|off|true|true|false|0|true", "masked, autocomplete off, focused, Submit off, no variable name, no dialog, a preview");
+    // The preview is the session's screen (Live frames), with the page's address.
+    until(&client, "String(!!document.querySelector('.pwc .pvb img') && document.querySelector('.pwc .pvb img').naturalWidth > 0)", "true", 15).await;
+    assert!(txt(eval(&client, "document.querySelector('.pwc .pvh .a').textContent").await).ends_with("examples/demo/login.html"));
+    eval(&client, "document.querySelector('.pwc .hd').scrollIntoView({ block: 'start' }), 'ok'").await;
+    shot("pw1-1-waiting").await;
+    eval(&client, "document.querySelector('.pwc .ft').scrollIntoView({ block: 'end' }), 'ok'").await;
+    shot("pw1-1b-waiting-preview").await;
+
+    // Typed: Submit on; Enter sends it; the run goes on and passes; one line stays.
+    eval(&client, "(() => { const i = document.querySelector('.pwc .pw-in'); i.value = 'rahasia123'; i.dispatchEvent(new Event('input', { bubbles: true })); return 'ok'; })()").await;
+    assert_eq!(txt(eval(&client, "document.querySelector('.pw-submit').getAttribute('aria-disabled')").await), "false");
+    eval(&client, "document.querySelector('.pwc .hd').scrollIntoView({ block: 'start' }), 'ok'").await;
+    shot("pw1-2-typed").await;
+    eval(&client, "document.querySelector('.pwc .pw-in').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })), 'ok'").await;
+    see(&client, "Correct login: passed").await;
+    until(&client, "String([...document.querySelectorAll('.pw-asks .rt')].some((r) => r.textContent === 'Signed in. Password saved for Motmaina.'))", "true", 15).await;
+    assert_eq!(txt(eval(&client, "String(document.querySelectorAll('.pwc').length)").await), "0", "the card folded to its line");
+    shot("pw1-3-saved").await;
+    // The tab title is back once nothing waits.
+    assert!(!txt(eval(&client, "document.title").await).contains("Password needed"));
+
+    // A second ask (the saved password removed), cancelled: its line with Ask again.
+    eval(&client, &api("'/api/secrets', { action: 'remove', app: 'motmaina', name: 'TEST_PASSWORD' }".into())).await;
+    say(&client, "Check the login").await;
+    until(&client, "String(!!document.querySelector('.pwc'))", "true", 30).await;
+    assert!(txt(eval(&client, "document.title").await).starts_with("(1) Password needed"), "the tab says it");
+    eval(&client, "[...document.querySelectorAll('.pwc button')].find((b) => b.textContent === 'Cancel').click(), 'ok'").await;
+    until(&client, "String([...document.querySelectorAll('.pw-asks .res')].some((r) => r.textContent.includes('Stopped: no password given.') && r.textContent.includes('Ask again')))", "true", 15).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+    let after = txt(eval(&client, "[document.querySelectorAll('.pwc').length, [...document.querySelectorAll('.pw-asks .rt')].map((r) => r.textContent).join(';')].join('|')").await);
+    assert_eq!(after, "0|Stopped: no password given.", "no card comes back; the earlier line belongs to the earlier message");
+    shot("pw1-4-cancelled").await;
+
+    // Never in Chat's data or History.
+    let chat = eval(&client, "(async () => JSON.stringify(await api('/api/chat?agent=default')))()").await;
+    assert!(!chat.contains("rahasia123"), "{chat}");
+    let mut stack = vec![home.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if !p.ends_with("viewer") {
+                    stack.push(p);
+                }
+            } else if p.to_string_lossy().contains("history") {
+                assert!(!String::from_utf8_lossy(&std::fs::read(&p).unwrap_or_default()).contains("rahasia123"), "{}", p.display());
+            }
+        }
+    }
+    let _ = call(&client, "session", json!({ "action": "stop", "id": "viewer" })).await;
+    let _ = std::fs::remove_dir_all(&home);
+}
