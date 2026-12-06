@@ -1880,7 +1880,15 @@ fn check_step(step: &Step, defined: &mut HashSet<String>, out: &mut dyn FnMut(St
             Some(_) => Ok(String::new()),
             None => Err(code_needed(&v)),
         };
-        let usable = if unsaved_code(&v) { unasked() } else { lookup(&v) };
+        // PW1: a password nobody saved is asked for when an `inputText` types it (dashboard runs a
+        // person started); anywhere else it fails as before.
+        let usable = if unsaved_code(&v) {
+            unasked()
+        } else if matches!(step.unconfirmed(), Step::InputText { .. }) && unsaved_password(&v) {
+            Ok(String::new())
+        } else {
+            lookup(&v)
+        };
         if !defined.contains(&v)
             && let Err(e) = usable
         {

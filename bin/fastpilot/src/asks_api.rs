@@ -142,7 +142,8 @@ pub async fn change(axum::Json(body): axum::Json<Value>) -> Response {
             let Some(value) = body["value"].as_str() else { return refuse(StatusCode::BAD_REQUEST, "value is required") };
             // The app and name come from the ask this dashboard reads itself, never from the page.
             let Some(a) = asks::pending(&dir).into_iter().find(|a| a.id == id) else {
-                return refuse(StatusCode::CONFLICT, if lock(&ENDED).iter().any(|e| e["id"] == id) { "Already answered in another window." } else { "Too late. The run already stopped." });
+                let answered = lock(&GIVEN).contains_key(id) || lock(&ENDED).iter().any(|e| e["id"] == id);
+                return refuse(StatusCode::CONFLICT, if answered { "Already answered in another window." } else { "Too late. The run already stopped." });
             };
             if crate::apps::get(&a.app).is_none() || fastpilot_core::secrets::check_name(&a.name).is_err() {
                 return refuse(StatusCode::CONFLICT, "This password is not for an app of this dashboard.");
