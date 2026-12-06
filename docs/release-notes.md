@@ -1,3 +1,23 @@
+## What's new in 0.7.6
+
+Chat keeps going while it works, long messages fit, and a real iPhone is set up with buttons.
+
+- **Chat keeps going while it works.** Type your next message at any time. It waits in line as *Queued · sends when this answer ends* (up to 5, each with **Remove** and **Undo**) and goes to the bot as soon as the answer ends. **Stop** still stops the answer. If the answer stops with an error, your queued messages come back in the box.
+- **Try again keeps what you typed.** It sends the failed message again and does not empty the box.
+- **Long test plans fit.** You can send up to **50,000 characters** in one message (the limit was 4,000). A long message is folded in the chat with **Show all**; the box counts from 45,000 and tells you before it is too long.
+- **A real iPhone is set up with buttons.** The Device page and Chat show one **Set up this iPhone** card: Xcode new enough, iPhone trusted, Developer Mode, Apple ID, **Install helper on iPhone**, then pick the app from the list of apps on the phone. If your default Xcode is too old, **Use Xcode** lets fastpilot use a newer one for its own work only. No terminal commands, no team id, no bundle id to type.
+- When you ask Chat to use the iPhone before it is set up, the card shows in the chat; after you pick the app, the answer **goes on without a reload**.
+- The app list says plainly when your app is not on the iPhone yet, using the app's whole name.
+
+### Upgrade note
+- Apple still needs Xcode (new enough for the phone's iOS), an Apple ID signed in to Xcode (a free one is fine) and Developer Mode on the iPhone.
+
+### Known limits
+- The iPhone setup was tested with stand-in Apple tools, **not yet on a real iPhone**. Please tell us what you see.
+- After **Use Xcode**, the "check results" list on the Device page can still say the old Xcode (for example "Xcode 16.1 · Ready"), also after Check again.
+- After **Try again**, the line "Your queued messages are back in the box." can stay on screen while the new answer works.
+- Both are planned for 0.7.7. The known limits of 0.7.5, 0.7.4, 0.7.3 and 0.7.2 still apply.
+
 ## What's new in 0.7.5
 
 Live and Device are more honest, and Chat keeps finding your saved tests.
