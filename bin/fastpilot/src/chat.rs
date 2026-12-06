@@ -1758,6 +1758,8 @@ async fn turn(agent: &str, text: &str, tickets: Option<&str>, bot: u64, resume: 
     crate::run::claude_ready().await?;
     let mcp = json!({ "mcpServers": { "fastpilot": { "type": "stdio", "command": exe, "args": ["mcp"], "env": env } } });
     let mut cmd = tokio::process::Command::new(crate::run::claude_bin());
+    // PW1: a step may wait up to 14 minutes for the person's password.
+    cmd.env("MCP_TOOL_TIMEOUT", crate::run::MCP_TOOL_TIMEOUT);
     cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--model", &explore.effective.model])
         // The skill library (S5): the index here, each skill's text through docs(topic: "skill/<name>").
         .args(["--append-system-prompt", &format!("{SYSTEM}\n\n{}{}{}", fastpilot_mcp::skills::index_of(&me.skills), context(), crate::agents::prompt(&me))])

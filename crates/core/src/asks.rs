@@ -26,8 +26,22 @@ pub const CAP: Duration = Duration::from_secs(14 * 60);
 /// The longest password taken from an answer (Security PW1 L6).
 pub const MAX_VALUE: usize = 1024;
 
-/// What a step's error says when nobody entered the password in time.
-pub const NOT_ENTERED: &str = "nobody entered the password ";
+/// How a step's error starts when the person ended the wait (Cancel, 3 tries, 10 minutes): the
+/// test stops there, with no other attempt (see [`ended`]).
+pub const STOPPED: &str = "Stopped: ";
+
+/// The lines a stopped ask ends with (HANDOFF-PW1 §4).
+pub const NO_PASSWORD: &str = "Stopped: no password given.";
+pub const THREE_TRIES: &str = "Stopped: the password didn't work 3 times. Check the account, then ask again.";
+
+/// How many asks ended without a password in this process. The run trusts [`STOPPED`] in a step's
+/// error only when this went up during that step, so a page's own text cannot end a test.
+static ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`ENDED`].
+pub fn ended() -> u64 {
+    ENDED.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 /// Does this run have a person to ask? Only runs the dashboard started for a person (a Chat turn,
 /// Run now, run on all platforms) get the ask folder; schedules and terminal runs never do (L2).
@@ -105,9 +119,18 @@ fn ask_in(dir: &Path, name: &str, mut what: serde_json::Value, wait: Duration) -
     what["until_ms"] = (now + wait.as_millis() as u64).into();
     crate::codes::create_private(&ask, &what.to_string()).map_err(|e| failed(format!("the dashboard cannot ask for it ({e})")))?;
     let cap = Instant::now() + CAP;
+    let cancel = dir.join(format!("{id}.cancel"));
     let got = loop {
         if let Some(v) = read_answer(&answer) {
             break Some(v);
+        }
+        // The person pressed Cancel (or Stop), or the dashboard stopped asking after 3 tries.
+        if let Ok(why) = std::fs::read_to_string(&cancel) {
+            for f in [&ask, &answer, &cancel] {
+                let _ = std::fs::remove_file(f);
+            }
+            ENDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(if why.trim() == "tries" { THREE_TRIES } else { NO_PASSWORD }.to_owned());
         }
         // The card moves `until_ms` while the person types (from the last key, PR 2); never past CAP.
         let until = std::fs::read_to_string(&ask).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["until_ms"].as_u64()).unwrap_or(0);
@@ -125,8 +148,10 @@ fn ask_in(dir: &Path, name: &str, mut what: serde_json::Value, wait: Duration) -
             Ok(Answer { id, value })
         }
         None => {
+            let _ = std::fs::remove_file(&cancel);
+            ENDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let m = wait.as_secs().div_ceil(60).max(1);
-            Err(failed(format!("{NOT_ENTERED}{name} within {m} minute{}, so this step failed", if m == 1 { "" } else { "s" })))
+            Err(format!("{STOPPED}waited {m} minute{} for the password.", if m == 1 { "" } else { "s" }))
         }
     }
 }
@@ -208,6 +233,47 @@ pub fn answer(dir: &Path, id: &str, value: &str) -> Result<(), String> {
     })
 }
 
+/// The person is typing in the card for the ask `id`: the run waits [`WAIT`] from now, never past
+/// [`CAP`] from the ask (Security PW1 L5).
+pub fn keep(dir: &Path, id: &str) -> Result<(), String> {
+    let gone = || "Too late. The run already stopped.".to_owned();
+    if !crate::codes::valid_id(id) || !pending(dir).iter().any(|a| a.id == id) {
+        return Err(gone());
+    }
+    let path = dir.join(format!("{id}.ask"));
+    let mut v: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or_else(gone)?;
+    let created = v["created_ms"].as_u64().unwrap_or(0);
+    let until = (crate::change::now_ms() + WAIT.as_millis() as u64).min(created + CAP.as_millis() as u64);
+    v["until_ms"] = until.into();
+    let tmp = dir.join(format!("{id}.keep"));
+    let _ = std::fs::remove_file(&tmp);
+    crate::codes::create_private(&tmp, &v.to_string()).map_err(|_| gone())?;
+    std::fs::rename(&tmp, &path).map_err(|_| gone())
+}
+
+/// End the wait of the ask `id`: `tries` (the dashboard after 3 rejected tries) or the person's
+/// Cancel. The run stops the test with [`THREE_TRIES`] or [`NO_PASSWORD`]; nothing is typed.
+pub fn cancel(dir: &Path, id: &str, tries: bool) -> Result<(), String> {
+    if !crate::codes::valid_id(id) || !pending(dir).iter().any(|a| a.id == id) {
+        return Err("Too late. The run already stopped.".into());
+    }
+    crate::codes::create_private(&dir.join(format!("{id}.cancel")), if tries { "tries" } else { "cancel" }).map_err(|_| "Already answered in another window.".to_owned())
+}
+
+/// How asks ended since the last call: `(id, result, said)` from each `<id>.result`, which is
+/// removed once read (the dashboard saves or forgets the password on it).
+pub fn take_results(dir: &Path) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = e.path();
+        let Some(id) = path.file_name().and_then(|f| f.to_str()).and_then(|f| f.strip_suffix(".result")).filter(|id| crate::codes::valid_id(id)).map(str::to_owned) else { continue };
+        let v: serde_json::Value = std::fs::symlink_metadata(&path).ok().filter(|m| m.file_type().is_file() && m.len() < 4096).and_then(|_| std::fs::read_to_string(&path).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        out.push((id, v["result"].as_str().unwrap_or("unknown").to_owned(), v["said"].as_str().unwrap_or("").to_owned()));
+    }
+    out
+}
+
 /// How the ask `id` ended, for the dashboard: `<id>.result` with the outcome and, for a rejected
 /// one, what the page said (masked, at most 120 characters). Never a value.
 pub fn result(id: &str, outcome: Outcome, said: Option<&str>) {
@@ -225,26 +291,27 @@ struct Typed {
     saved: Vec<String>,
 }
 
-static TYPED: std::sync::Mutex<Option<Typed>> = std::sync::Mutex::new(None);
+/// Per session (Security PW1 L7): only a check of the session that typed the password judges it.
+static TYPED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, Typed>>> = std::sync::LazyLock::new(Default::default);
 
-/// A step typed the answers `asked` (ask ids) and the saved passwords `saved` (names).
-pub(crate) fn typed(asked: Vec<String>, saved: Vec<String>) {
+/// A step of `session` typed the answers `asked` (ask ids) and the saved passwords `saved` (names).
+pub(crate) fn typed(session: usize, asked: Vec<String>, saved: Vec<String>) {
     if asked.is_empty() && saved.is_empty() {
         return;
     }
-    *TYPED.lock().unwrap_or_else(|p| p.into_inner()) = Some(Typed { asked, saved });
+    TYPED.lock().unwrap_or_else(|p| p.into_inner()).insert(session, Typed { asked, saved });
 }
 
-/// Is a typed password waiting for the run's next check?
-pub(crate) fn waiting_check() -> bool {
-    TYPED.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+/// Is a password typed in `session` waiting for that session's next check?
+pub(crate) fn waiting_check(session: usize) -> bool {
+    TYPED.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&session)
 }
 
 /// The run's first check after typing: `passed`, and whether a password field is still on screen
 /// (`None`: unknown). Accepted only when it passed and none is (L3); rejected only when it failed
 /// with one there. A rejected saved password is not typed again until the person enters it anew.
-pub(crate) fn checked(passed: bool, password_field: Option<bool>, said: Option<&str>) -> Outcome {
-    let Some(t) = TYPED.lock().unwrap_or_else(|p| p.into_inner()).take() else { return Outcome::Unknown };
+pub(crate) fn checked(session: usize, passed: bool, password_field: Option<bool>, said: Option<&str>) -> Outcome {
+    let Some(t) = TYPED.lock().unwrap_or_else(|p| p.into_inner()).remove(&session) else { return Outcome::Unknown };
     let outcome = match (passed, password_field) {
         (true, Some(false)) => Outcome::Accepted,
         (false, Some(true)) => Outcome::Rejected,
@@ -458,8 +525,8 @@ mod tests {
         let result: Value = serde_json::from_str(&std::fs::read_to_string(e.dir.join(&left[0])).expect("result")).expect("json");
         assert_eq!((result["result"].as_str(), result["said"].as_str()), (Some("rejected"), Some("Wrong password, try again")), "{result}");
         // L3: a check that passes on the sign-in page itself (the field is still there) is unknown.
-        typed(vec!["0123456789abcdef0123456789abcdef".into()], Vec::new());
-        assert_eq!(checked(true, Some(true), None), Outcome::Unknown);
+        typed(1, vec!["0123456789abcdef0123456789abcdef".into()], Vec::new());
+        assert_eq!(checked(1, true, Some(true), None), Outcome::Unknown);
         // A saved password the page rejects is marked and not typed again.
         crate::secrets::set("shop", "SAVED_PASS", "old-one").expect("save");
         let flow = "- inputText: { into: Password, text: \"${SAVED_PASS}\" }\n- assertVisible: Dashboard\n";
@@ -474,6 +541,76 @@ mod tests {
         // Saving it again clears the mark.
         crate::secrets::set("shop", "SAVED_PASS", "new-one").expect("save");
         assert!(!crate::secrets::not_working("shop", "SAVED_PASS"));
+    }
+
+    /// Security PW1 L7: two sessions run at once. A check that passes in the other session (signed
+    /// in, no password field) never judges the password this session typed; only this session's
+    /// own check does, and it says `rejected`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_check_of_another_session_never_judges_the_password() {
+        let e = env("sessions");
+        let a = std::sync::Arc::new(SignIn { url: Mutex::new("https://shop.example/login".into()), typed: Mutex::new(Vec::new()), right: "right-one" });
+        let b = std::sync::Arc::new(SignIn { url: Mutex::new("https://shop.example/home".into()), typed: Mutex::new(vec!["b-pass".into()]), right: "b-pass" });
+        let person = person(e.dir.clone(), "wrong-one", None);
+        let typed_in_a = crate::engine::run_steps(&*a, "- inputText: { into: Password, text: \"${TEST_PASSWORD}\" }\n").await;
+        person.join().expect("person");
+        assert!(typed_in_a[0].0, "{typed_in_a:?}");
+        // Session B checks at the same time and passes on its own signed-in page.
+        let (b_checks, _) = tokio::join!(crate::engine::run_steps(&*b, "- assertVisible: Dashboard\n"), tokio::time::sleep(Duration::from_millis(10)));
+        assert!(b_checks[0].0, "{b_checks:?}");
+        assert!(files(&e.dir).iter().all(|f| !f.ends_with(".result")), "B's check judged nothing: {:?}", files(&e.dir));
+        // A's own check fails with the field still there: rejected.
+        let a_checks = crate::engine::run_steps(&*a, "- assertVisible: Dashboard\n").await;
+        assert!(!a_checks[0].0);
+        let results = take_results(&e.dir);
+        assert_eq!(results.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["rejected"], "{results:?}");
+        assert!(files(&e.dir).is_empty(), "the result is taken once");
+    }
+
+    /// PW1: the person's Cancel and the dashboard's stop after 3 tries end the wait with their
+    /// line; nothing is typed, and the run knows the wait ended (not a page's words).
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn cancel_and_three_tries_stop_with_their_line() {
+        let e = env("cancel");
+        for (tries, line) in [(false, NO_PASSWORD), (true, THREE_TRIES)] {
+            let page = SignIn { url: Mutex::new("https://shop.example/login".into()), typed: Mutex::new(Vec::new()), right: "x" };
+            let d = e.dir.clone();
+            let person = std::thread::spawn(move || {
+                for _ in 0..200 {
+                    if let Some(a) = pending(&d).first() {
+                        cancel(&d, &a.id, tries).expect("cancel");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                panic!("never asked");
+            });
+            let before = ended();
+            let report = crate::engine::run_steps(&page, "- inputText: { into: Password, text: \"${TEST_PASSWORD}\" }\n").await;
+            person.join().expect("person");
+            assert_eq!(report[0].1, line, "{report:?}");
+            assert!(ended() > before);
+            assert!(page.typed.lock().unwrap_or_else(|p| p.into_inner()).is_empty());
+            assert!(files(&e.dir).is_empty(), "{:?}", files(&e.dir));
+        }
+    }
+
+    /// Security PW1 L5: typing in the card moves the end of the wait to 10 minutes from now, but
+    /// never past 14 minutes from the ask.
+    #[test]
+    fn keep_moves_the_wait_but_never_past_the_cap() {
+        let e = env("keep");
+        crate::codes::ensure_dir(&e.dir).expect("dir");
+        let id = "0123456789abcdef0123456789abcdef";
+        let now = crate::change::now_ms();
+        let created = now - 13 * 60_000;
+        std::fs::write(e.dir.join(format!("{id}.ask")), serde_json::json!({ "kind": "password", "name": "TEST_PASSWORD", "created_ms": created, "until_ms": now + 5_000 }).to_string()).expect("ask");
+        keep(&e.dir, id).expect("keep");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(e.dir.join(format!("{id}.ask"))).expect("ask")).expect("json");
+        assert_eq!(v["until_ms"].as_u64(), Some(created + CAP.as_millis() as u64), "capped at 14 minutes from the ask");
+        assert!(keep(&e.dir, "ffffffffffffffffffffffffffffffff").is_err());
     }
 
     /// Security PW1 L2: without the dashboard's ask folder (a schedule, a terminal run) nobody is
