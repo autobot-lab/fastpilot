@@ -997,7 +997,7 @@ pub fn start_now(id: &str) -> Res<()> {
         // V042: a person clicked Run now: the first iPhone test may build the runner, and the
         // person can be asked for a one-time code or a password (E1/PW1).
         .env("FASTPILOT_RUN_BY_PERSON", "1")
-        .env(crate::ui::person_env().0, crate::ui::person_env().1)
+        .envs(crate::ui::person_env_here())
         .stdin(std::process::Stdio::null())
         .stdout(out)
         .stderr(err)

@@ -1411,6 +1411,12 @@ fn start_background_then(args: &[&str], log_name: &str, agent: Option<&crate::ag
     if let Some(a) = agent {
         cmd.env("FASTPILOT_AGENT", &a.id).env("FASTPILOT_AGENT_NAME", &a.name);
     }
+    // E1/PW1 (Security L2): a person asked for this run (Chat, a card, Run now): it may ask them for
+    // a one-time code or a password, when there is a dashboard to ask in.
+    match crate::ui::person_env_here() {
+        Some((k, v)) => cmd.env(k, v),
+        None => cmd.env_remove(fastpilot_core::codes::ENV),
+    };
     // F1: started by the dashboard: the run is for its app (the one whose tests it found), also
     // when the dashboard's folder is not that app's; the same key check as Chat's fastpilot.
     if std::env::var_os("FASTPILOT_DIR").is_none()

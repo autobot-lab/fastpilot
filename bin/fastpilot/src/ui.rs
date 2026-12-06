@@ -955,6 +955,18 @@ pub(crate) fn person_env() -> (&'static str, String) {
     (fastpilot_core::codes::ENV, code_dir().display().to_string())
 }
 
+/// [`person_env`] for a run started here for a person, when there is someone to ask: this is the
+/// dashboard, or a process the dashboard started for a person (it has the folder already). A run
+/// started from a terminal asks nobody.
+pub(crate) fn person_env_here() -> Option<(&'static str, String)> {
+    let here = std::env::var(fastpilot_core::codes::ENV).ok().filter(|d| !d.is_empty());
+    match (here, APP_KEY.get()) {
+        (Some(d), _) => Some((fastpilot_core::codes::ENV, d)),
+        (None, Some(_)) => Some(person_env()),
+        (None, None) => None,
+    }
+}
+
 /// E1: the one-time codes runs wait for now (names and tests, never a value).
 async fn codes_list() -> Response {
     axum::Json(json!({ "codes": fastpilot_core::codes::pending(&code_dir()) })).into_response()
