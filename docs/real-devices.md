@@ -19,6 +19,26 @@ restores them when the session stops. Unauthorized/offline phones are listed wit
 
 ## iPhone / iPad (iOS 17+; iOS 26 needs Xcode 26)
 
+**With buttons (fastpilot 0.7.6 and later).** Plug the iPhone in, unlock it and tap **Trust**. Then open
+**Device** in `fastpilot ui` (or ask Chat to check your real device): the **Set up this iPhone** card lists
+the steps and checks them again by itself every few seconds.
+
+- **Xcode new enough for the phone's iOS.** If not, the card says so and has an **Open App Store**
+  button. If several Xcodes are installed and a newer one can test the phone, it offers **Use Xcode x.y**
+  (fastpilot uses it for its own commands; nothing is changed on your Mac and no `sudo` is typed).
+- **Developer Mode** on the iPhone (Settings → Privacy & Security → Developer Mode, then restart it).
+- **Apple ID in Xcode** (Xcode → Settings → Accounts; a free one is fine). One team is used
+  automatically; with several, you pick one from a list once.
+- **Install helper on iPhone** builds the helper app from sources inside the fastpilot program, signs
+  it with that team and installs it on this iPhone only. A free Apple ID's helper works for 7 days; the
+  card shows **Reinstall helper** before it stops. The first time, trust your Apple ID on the iPhone
+  (Settings → General → VPN & Device Management).
+- **App to test**: pick it from the list of apps on the iPhone. (**More options** lets you type the bundle id of an app that is on the phone.)
+
+Apple still requires the Xcode, the Apple ID and Developer Mode. Plugged-in phones must be allowed
+first (the card asks, or turn on `allow_physical_devices`). The steps below do the same by hand, for a
+source checkout or for the terminal.
+
 1. Mac: install the Xcode that matches the phone's iOS, `sudo xcode-select -s /Applications/Xcode.app`,
    open it once. Xcode → Settings → Accounts → add your Apple ID (a free personal team works).
 2. iPhone: USB, unlock, **Trust This Computer**; Settings → Privacy & Security → **Developer Mode**

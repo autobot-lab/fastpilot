@@ -144,8 +144,8 @@ curl -fsSL https://raw.githubusercontent.com/autobot-lab/fastpilot/main/scripts/
   `FASTPILOT_INSTALL_DIR=/usr/local/bin`. For a specific version: `FASTPILOT_VERSION=0.7.6`.
 - Without installing: `npx -y fastpilot mcp`.
 - Homebrew is not available yet (the tap repo does not exist yet).
-- The Android agent is already built into the release binary. iOS still needs Xcode and the runner from a checkout
-  (`ios-runner/build.sh`, see [Build from source](#build-from-source)).
+- The Android agent is already built into the release binary. iOS needs Xcode; `fastpilot setup ios` builds the test
+  runner once (about 5 minutes, see [iOS](#ios)).
 
 ### Check and prepare your computer
 
@@ -1022,9 +1022,11 @@ fastpilot run tests/ --changed release-1  # compared with a branch, tag or commi
   extension button in the tab you want to control. The relay only accepts connections that carry a random per-session token;
   the extension gets it through native messaging (web pages cannot reach it). Details in
   [extension-chrome/README.md](../extension-chrome/README.md).
-- **Physical iPhone/iPad and Android phones**: see [docs/real-devices.md](real-devices.md). In short:
-  check readiness with `fastpilot ios doctor`, build the runner for iPhone, then start a session with
-  `device: ios-device:<udid>` or `device: android-device:<serial>`.
+- **Physical iPhone/iPad and Android phones**: see [docs/real-devices.md](real-devices.md). In short: for an
+  iPhone, open **Device** in `fastpilot ui` and follow **Set up this iPhone** (0.7.6 and later; buttons, no
+  terminal). In a terminal, check readiness with `fastpilot ios doctor`. Then start a session with
+  `device: ios-device:<udid>` or `device: android-device:<serial>`. From a source checkout you can also
+  build the runner for the phone yourself:
 
 ```bash
 FASTPILOT_IOS_TEAM=<team id> FASTPILOT_IOS_BUNDLE_PREFIX=com.<nama>.fastpilot ios-runner/build.sh --device <udid>

@@ -5,19 +5,24 @@ You say what to check; AI runs it on your own computer, shows you every step liv
 what passed and what failed. Free, open source, no cloud. Payment and delete-account buttons are
 blocked from the start.
 
-New in 0.7.5:
-- **Live shows the Android or iPhone screen again** when you start with just `fastpilot`. In 0.7.4
-  it could say "no picture from this session". Now, if the screen cannot be shown, it says why.
-- **Device** tells you when Claude Code is installed but **not signed in**, with a **Sign in to
-  Claude** button. `fastpilot doctor` says it too.
-- Emulators show **their own names** (and serial) on Device, so two of them are no longer both
-  called "Emulator". `fastpilot demo` uses the device you chose for tests.
-- The iPhone row says **set up iPhone testing first** until the one-time setup is done.
-- `fastpilot demo` opens **Demo shop** first and leaves **My tester** as it was.
-- Chat keeps finding your saved tests when you start `fastpilot` in another folder. Before, after
-  your first message, "run the demo tests" could say there were no saved tests. Chat history from
-  older versions moves into the app's folder.
-- Counts read right: "1 needs attention", "1 fix can be applied".
+New in 0.7.6:
+- **Chat keeps going while it works.** Type your next message at any time. It waits in line as
+  *Queued · sends when this answer ends* (up to 5, each with **Remove** and **Undo**) and goes to the
+  bot as soon as the answer ends. **Stop** still stops the answer.
+- **Long test plans fit.** You can send up to **50,000 characters** in one message (the limit was 4,000).
+  A long message is folded in the chat with **Show all**; the box counts from
+  45,000 and tells you before it is too long.
+- **A real iPhone is set up with buttons.** The Device page and Chat show one **Set up this iPhone**
+  card: Xcode new enough, iPhone trusted, Developer Mode, Apple ID, **Install helper on iPhone**, then
+  pick the app from the list of apps on the phone. No terminal commands, no team id, no bundle id to
+  type. Apple still needs Xcode (new enough for the phone's iOS), an Apple ID signed in to Xcode (a
+  free one is fine) and Developer Mode on the iPhone. It is tested with stand-in Apple tools, not yet
+  on a real iPhone.
+
+New in 0.7.5: **Live shows the Android or iPhone screen** when you start with just `fastpilot`, and
+says why when it cannot. **Device** says when Claude Code is **not signed in** (with a **Sign in to
+Claude** button), and lists emulators by their own names. `fastpilot demo` opens **Demo shop** first.
+Chat keeps finding your saved tests when you start `fastpilot` in another folder, and counts read right.
 
 New in 0.7.4: **Chat answers with the AI model you chose for each agent** (Claude, or another
 provider), and every agent shows all its tabs from the first start. Since 0.7.2, each agent can use
@@ -27,9 +32,9 @@ while the test waits. fastpilot is **MIT**-licensed. See the
 
 <img src="docs/images/11-chat-demo-result.png" width="860" alt="The fastpilot dashboard. On the left, the agent Demo shop. In the chat, the answer to 'run the demo tests': All 3 demo tests passed, with one row per test: Fill in the card form (stops before Pay), Add a product to the cart and Check the login, each Passed.">
 
-<img src="docs/images/demo.gif" width="860" alt="A 50-second tour of fastpilot: run the demo tests from Chat, watch the steps on Live, see the answer, pick the AI on the Model tab, make a report, turn on a one-click schedule, and rename an app with Undo.">
+<img src="docs/images/demo.gif" width="860" alt="A 53-second tour of fastpilot: run the demo tests from Chat, type the next message while it works and see it wait in line, watch the steps on Live, see the answer, pick the AI on the Model tab, make a report, turn on a one-click schedule, and rename an app with Undo.">
 
-*A 51-second tour, sped up where the AI is working. It was recorded from the code of 0.7.5, with fastpilot's own demo and Claude as the AI.*
+*A 53-second tour, sped up where the AI is working. It was recorded from the code of 0.7.6, with fastpilot's own demo and Claude as the AI.*
 
 ## Start in 2 steps
 
@@ -104,10 +109,22 @@ Shows whether Chrome, Android, and iOS are ready, with a ✓ or the reason why n
   Claude** and sign in once in the Terminal that opens.
 - **Install Chrome**, **Set up an emulator** and **Set up iPhone testing** are **Fix** buttons. Each
   asks you first and says what it will do. They work only from this page, never from Chat.
-- **iPhone** testing needs a one-time setup with your Xcode (about 5 minutes).
+- **iPhone simulator** testing needs a one-time setup with your Xcode (about 5 minutes).
+- A **plugged-in iPhone** shows a **Set up this iPhone** card with its steps. Each step is done (✓),
+  a button, or one plain sentence; fastpilot checks again by itself every few seconds. **Install
+  helper on iPhone** builds a small helper app with your Xcode and Apple ID and installs it on that
+  iPhone only (a free Apple ID's helper works for 7 days, and the card tells you before it stops).
+  Then pick the app to test from the list of apps on the phone. Plugged-in phones must be allowed
+  first (the card asks).
+  The iPhone's row says where it stands on the right: **Not set up**, **Ready**, **Not answering**, or
+  **Not found** (with "Plug it in with a cable, unlock it and tap Trust"). When a free Apple ID's helper
+  is about to stop, the row offers **Reinstall helper**. If no Apple ID is signed in, **Open Xcode**
+  takes you to Xcode to add one (Settings › Accounts).
 - Only web? Chrome is enough.
 
-<img src="docs/images/18-device.png" width="860" alt="The Device page: Web Chrome is Ready. Under Android emulator, two emulators are listed by name with their serial in small type: Small Phone API 29 (emulator-5554, in use) and Small Phone API 35 (emulator-5556, running, with a Use for tests button). Under iPhone simulator, iPhone 16 is in use and other simulators have Use for tests buttons.">
+<img src="docs/images/18-device.png" width="768" alt="The iPhone row on the Device page for an example iPhone (Sam's iPhone, iOS 27.2.1, tagged Not set up) with its Set up this iPhone card open: 4 of 6 steps done. Xcode 27.2 can test iOS 27.2, the iPhone trusts this Mac, Developer Mode is on, and an Apple ID is signed in, each with a check mark. Step 5, fastpilot helper on the iPhone, has an Install helper on iPhone button; step 6, App to test, waits."">
+
+<img src="docs/images/20-iphone-apps.png" width="768" alt="The same card after the helper is installed: 5 of 6 steps done, and step 6 lists the apps on the iPhone (Example Notes, Example Shop) with a search box, to pick the one to test.">
 
 ### 2. AI model and passwords: **Settings**
 - **AI model:** Claude Code is used by default, with your own sign-in and no API key. Under
@@ -289,6 +306,14 @@ starts another; several can work at once, up to your "tests at once" limit, and 
 for a free slot). **Stop** ends an answer and makes nothing it was about to make. Removing a chat
 keeps it 7 days, with Undo.
 
+You do not have to wait for an answer: type the next message and send it. It shows as **Queued** (up to 5,
+each with **Remove**) and goes to the bot when the answer ends. A message can be up to 50,000 characters,
+so you can paste a long test plan; it is folded in the chat, with **Show all**.
+
+<img src="docs/images/21-chat-queue.png" width="860" alt="The fastpilot Chat while an answer is working: the sidebar says Working · 2 queued. Two messages sent in the meantime show with dashed borders and the line Queued · sends when this answer ends, each with a Remove link. The box has a Stop button and a Send button.">
+
+<img src="docs/images/22-chat-long.png" width="860" alt="A long test plan sent in Chat (105 lines, about 4,800 characters), folded after 20 lines with a Show all (105 lines) link.">
+
 Every change can be undone: the terminal prints `Undo: fastpilot undo <id>`, and `fastpilot undo --list`
 shows what you can undo. Removing an app or a schedule keeps it 7 days (History › Recently removed,
 with Restore). A password is kept for its app in this Mac's Keychain
@@ -328,7 +353,8 @@ fastpilot doctor
 |---|---|
 | The dashboard link doesn't work | It works once, for 10 minutes. Type `fastpilot` again for a fresh one. Choose "Remember this browser" so a bookmark works next time |
 | Chrome or Android isn't ready | **Device** › Fix buttons, or `fastpilot setup web` / `fastpilot setup android` |
-| iPhone isn't ready | `fastpilot setup ios` (once, with Xcode) |
+| A plugged-in iPhone isn't ready, or says **Not found** or **Not answering** | **Device** › **Set up this iPhone**, and follow the steps. For **Not found** and **Not answering**: unplug and plug in the cable, unlock the iPhone and tap Trust |
+| The iPhone simulator isn't ready | `fastpilot setup ios` (once, with Xcode) |
 | fastpilot doesn't show up in Claude | Run `fastpilot doctor`, then `fastpilot init --global` |
 | A test stops with "Blocked by limits" | That's on purpose. See **Settings › Limits & permissions** |
 | A test stops with "setup needed: the test needs the password …" | In Chat, click **Save and run** on the card and type it once (or **Set value** in Settings › Secrets). In CI: `export FASTPILOT_VARS=TEST_PASS TEST_PASS=...` |
@@ -343,7 +369,7 @@ fastpilot doctor
   devices on another computer, known limits
 - [Physical phones](docs/real-devices.md)
 - [Release notes](https://github.com/autobot-lab/fastpilot/releases) (the latest is
-  [0.7.5](https://github.com/autobot-lab/fastpilot/releases/tag/v0.7.5))
+  [0.7.6](https://github.com/autobot-lab/fastpilot/releases/tag/v0.7.6))
 
 ## Contributing
 
