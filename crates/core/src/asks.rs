@@ -299,7 +299,11 @@ pub(crate) fn typed(session: usize, asked: Vec<String>, saved: Vec<String>) {
     if asked.is_empty() && saved.is_empty() {
         return;
     }
-    TYPED.lock().unwrap_or_else(|p| p.into_inner()).insert(session, Typed { asked, saved });
+    // Several steps (a user name, then the password) wait for the same next check.
+    let mut all = TYPED.lock().unwrap_or_else(|p| p.into_inner());
+    let t = all.entry(session).or_insert(Typed { asked: Vec::new(), saved: Vec::new() });
+    t.asked.extend(asked);
+    t.saved.extend(saved);
 }
 
 /// Is a password typed in `session` waiting for that session's next check?

@@ -1752,9 +1752,11 @@ fn chat_gives_the_password_card_the_user_asked_for() {
 #[test]
 fn chat_does_schedules_release_checks_apps_and_runs_at_once_with_undo() {
     let home = std::env::temp_dir().join(format!("fp-chat-fc3-{}", std::process::id()));
+    // PW1: the runs Chat starts here ask for a password nobody answers in this test: short waits,
+    // so they do not hold the device slots Chat's own sessions need.
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join(".fastpilot")).expect("home");
-    let ui = start_ui_with(&home, &[("FAKE_CHAT_DELAY_MS", "0")]);
+    let ui = start_ui_with(&home, &[("FAKE_CHAT_DELAY_MS", "0"), ("FASTPILOT_CODE_WAIT_MS", "300")]);
     let post = |path: &str, body: Value| request(ui.port, "POST", path, &ui.cookie, &body.to_string(), true);
     let get = |path: &str| -> Value { serde_json::from_str(&request(ui.port, "GET", path, &ui.cookie, "", false).1).expect("json") };
     let say = |text: &str| -> Value {
