@@ -1752,9 +1752,11 @@ fn chat_gives_the_password_card_the_user_asked_for() {
 #[test]
 fn chat_does_schedules_release_checks_apps_and_runs_at_once_with_undo() {
     let home = std::env::temp_dir().join(format!("fp-chat-fc3-{}", std::process::id()));
+    // PW1: the runs Chat starts here ask for a password nobody answers in this test: short waits,
+    // so they do not hold the device slots Chat's own sessions need.
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join(".fastpilot")).expect("home");
-    let ui = start_ui_with(&home, &[("FAKE_CHAT_DELAY_MS", "0")]);
+    let ui = start_ui_with(&home, &[("FAKE_CHAT_DELAY_MS", "0"), ("FASTPILOT_CODE_WAIT_MS", "300")]);
     let post = |path: &str, body: Value| request(ui.port, "POST", path, &ui.cookie, &body.to_string(), true);
     let get = |path: &str| -> Value { serde_json::from_str(&request(ui.port, "GET", path, &ui.cookie, "", false).1).expect("json") };
     let say = |text: &str| -> Value {
@@ -2704,4 +2706,148 @@ fn a_long_test_plan_reaches_the_bot_whole() {
     assert_eq!(std::fs::read_dir(home.join("claude-log")).expect("log").count(), 1, "nothing was sent");
     drop(ui);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// PW1 PR 2 (v0.7.7, user request 9629): a saved test needs a password nobody saved; run from
+/// Chat, the run waits at its step and the dashboard lists the ask (never a value). A wrong
+/// password: the page refuses it, nothing is saved, the try is counted. The right one: the page
+/// takes it, and only then it is saved for the app (F2 option A). A second answer and a POST from
+/// another site are refused. Neither value is in any API answer, History, log or run file.
+/// Before, the run stopped before step 1 with "needs the secret DEMO_PASS, and it is not set".
+#[test]
+fn a_password_asked_mid_run_is_typed_and_saved_only_after_the_sign_in_passed() {
+    if !chrome_available() {
+        return eprintln!("skipping: no Chrome");
+    }
+    let home = std::env::temp_dir().join(format!("fp-pw1-asks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let dash = home.join("empty");
+    std::fs::create_dir_all(&dash).expect("folder");
+    std::fs::create_dir_all(home.join("site")).expect("site");
+    let (right, wrong) = ("Zq7-mark-4412", "wrong-one-81x");
+    let page = home.join("site/shop.html");
+    std::fs::write(&page, format!("<!doctype html><title>Shop</title><label>Email <input aria-label=Email></label><label>Password <input id=p type=password aria-label=Password></label><button onclick=\"if (p.value === '{right}') {{ document.body.innerHTML = '<h1>Budi</h1>'; }} else {{ o.textContent = 'Wrong password, try again'; }}\">Masuk</button><p id=o role=alert></p>")).expect("page");
+    let target = std::fs::canonicalize(&page).expect("page").to_string_lossy().into_owned();
+    let env = [("FAKE_CHAT_DELAY_MS", "0"), ("FASTPILOT_DIR", ""), ("FASTPILOT_KEYSTORE", "file"), ("FASTPILOT_RETRY_BUDGET", "0")];
+    let ui = start_ui_in(&home, &dash, &env);
+    let mut seen = String::new();
+    let mut get = |path: &str| -> Value {
+        let body = request(ui.port, "GET", path, &ui.cookie, "", false).1;
+        seen.push_str(&body);
+        serde_json::from_str(&body).unwrap_or(Value::Null)
+    };
+    let post = |path: &str, body: Value| request(ui.port, "POST", path, &ui.cookie, &body.to_string(), true);
+    let say = |text: &str| {
+        let (st, body) = post("/api/chat", json!({ "message": text }));
+        assert_eq!(st, 200, "{body}");
+        wait_idle(&ui);
+    };
+    let log = home.join("fastpilot/logs/run-login.log");
+    let ran_after = |from: usize| -> String {
+        let until = Instant::now() + Duration::from_secs(120);
+        loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if text.len() > from && text[from..].contains(" tests: ") {
+                return text[from..].to_owned();
+            }
+            assert!(Instant::now() < until, "the run did not end: {text}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+
+    say(&format!("add the app file://{target} please"));
+    let app = get("/api/apps")["current"].as_str().unwrap_or("").to_owned();
+    let tests = home.join("fastpilot/apps").join(&app).join("tests");
+    std::fs::create_dir_all(&tests).expect("tests");
+    std::fs::write(tests.join("login.md"), format!("# Login\nplatform: web\ntarget: file://{target}\n- Sign in with a@b.com / ${{DEMO_PASS}} and tap \"Masuk\"\n- Check that \"Budi\" is visible\n")).expect("test");
+    let saved = home.join(".fastpilot/keys/secrets").join(&app).join("DEMO_PASS");
+
+    let ask = |get: &mut dyn FnMut(&str) -> Value, from: usize| -> Value {
+        let until = Instant::now() + Duration::from_secs(90);
+        loop {
+            let v = get("/api/asks");
+            if let Some(a) = v["asks"].as_array().and_then(|a| a.first()) {
+                return a.clone();
+            }
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(Instant::now() < until && !(text.len() > from && text[from..].contains(" tests: ")), "no password was asked: {text}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let ended = |get: &mut dyn FnMut(&str) -> Value, id: &str| -> String {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let v = get("/api/asks");
+            if let Some(e) = v["ended"].as_array().into_iter().flatten().find(|e| e["id"] == id) {
+                return e["line"].as_str().unwrap_or("").to_owned();
+            }
+            assert!(Instant::now() < until, "no line for {id}: {v}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+
+    // 1. A wrong password: refused by the page, not saved, try 1 of 3.
+    let from = std::fs::read_to_string(&log).map(|t| t.len()).unwrap_or(0);
+    say("run the login test");
+    let a = ask(&mut get, from);
+    assert_eq!((a["name"].as_str(), a["app"].as_str(), a["try"].as_u64()), (Some("DEMO_PASS"), Some(app.as_str()), Some(1)), "{a}");
+    let id = a["id"].as_str().unwrap_or("").to_owned();
+    // Another site cannot answer it.
+    let evil = {
+        let mut s = TcpStream::connect(("127.0.0.1", ui.port)).expect("connect");
+        let body = json!({ "action": "answer", "id": id, "value": "x" }).to_string();
+        s.write_all(format!("POST /api/asks HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nCookie: {}\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", ui.port, ui.cookie, body.len()).as_bytes()).expect("write");
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).expect("read");
+        raw.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0)
+    };
+    assert_eq!(evil, 403, "a POST from another site is refused");
+    let (st, body) = post("/api/asks", json!({ "action": "answer", "id": id, "value": wrong, "remember": true }));
+    assert!(st == 200 && !body.contains(wrong), "{st} {body}");
+    let (st, body) = post("/api/asks", json!({ "action": "answer", "id": id, "value": wrong, "remember": true }));
+    assert!(st == 409 && body.contains("Already answered in another window.") && !body.contains(wrong), "{st} {body}");
+    let out = ran_after(from);
+    assert!(out.contains("1 failed"), "{out}");
+    let line = ended(&mut get, &id);
+    assert!(line.starts_with("Password sent. The page didn't accept it. Try 1 of 3"), "{line}");
+    assert!(!saved.exists(), "a refused password is never saved");
+
+    // 2. The right one: the page takes it, and only then it is saved for the app.
+    let from = std::fs::read_to_string(&log).map(|t| t.len()).unwrap_or(0);
+    say("run the login test");
+    let a = ask(&mut get, from);
+    assert_eq!(a["try"].as_u64(), Some(2), "the try is counted across runs: {a}");
+    let id = a["id"].as_str().unwrap_or("").to_owned();
+    let (st, body) = post("/api/asks", json!({ "action": "answer", "id": id, "value": right, "remember": true }));
+    assert!(st == 200 && !body.contains(right), "{st} {body}");
+    let out = ran_after(from);
+    assert!(out.contains("1 tests: 1 passed"), "{out}");
+    let line = ended(&mut get, &id);
+    assert!(line.starts_with("Signed in. Password saved for"), "{line}");
+    assert!(saved.exists(), "saved after the sign-in passed");
+
+    // 3. Neither value anywhere: API answers, History, logs, run files, prompts.
+    seen.push_str(&request(ui.port, "GET", "/api/chat", &ui.cookie, "", false).1);
+    for v in [right, wrong] {
+        assert!(!seen.contains(v), "{v} in an API answer");
+    }
+    let mut stack = vec![home.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.starts_with(home.join("site")) {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(bytes) = std::fs::read(&p) {
+                let text = String::from_utf8_lossy(&bytes);
+                for v in [right, wrong] {
+                    assert!(!text.contains(v), "{v} in {}", p.display());
+                }
+            }
+        }
+    }
+    drop(ui);
+    let _ = std::fs::remove_dir_all(home);
 }

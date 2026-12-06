@@ -713,6 +713,8 @@ struct Agent {
     infra: Mutex<Option<String>>,
     /// F4: the one-time code nobody typed in time (its name): the test ended there.
     no_code: Mutex<Option<String>>,
+    /// PW1: the person ended the wait for the password (Cancel, 3 tries, 10 minutes): its line.
+    no_password: Mutex<Option<String>>,
 }
 
 impl Agent {
@@ -828,6 +830,7 @@ impl Agent {
             return text(format!("{why} Nothing starts this session again in this test: call finish with status fail and say that it could not start."), true);
         }
         let missed = fastpilot_core::codes::missed();
+        let asks_ended = fastpilot_core::asks::ended();
         let (ok, out) = if start { self.start_session(&input).await } else { self.fp.call_json(name, input.clone()).await };
         let joined: String = out.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
         // The device's runner did not come up (the iPhone runner on a busy computer): the test never ran.
@@ -850,6 +853,17 @@ impl Agent {
             *lock(&self.no_code) = Some(code);
             *lock(&self.verdict) = Some((false, "no code was typed".into()));
             return text("Nobody typed the one-time code in time, so the test stops here. Call no other tool.".into(), true);
+        }
+        // PW1: the person ended the wait for the password (Cancel, 3 tries, 10 minutes): the test
+        // ends here, with its line; asking again would only wait for the same person.
+        if !ok
+            && fastpilot_core::asks::ended() > asks_ended
+            && let Some(at) = joined.find(fastpilot_core::asks::STOPPED)
+        {
+            let line: String = joined[at..].lines().next().unwrap_or("").chars().take(200).collect();
+            *lock(&self.no_password) = Some(line.clone());
+            *lock(&self.verdict) = Some((false, line));
+            return text("The person did not give the password, so the test stops here. Call no other tool.".into(), true);
         }
         if start {
             if ok {
@@ -943,6 +957,10 @@ struct Session {
     failure: Option<String>,
 }
 
+/// PW1: Claude Code's limit for one fastpilot tool call (ms): above the password wait's cap (14
+/// minutes, `asks::CAP`), so the run, not Claude Code, says how the wait ended.
+pub const MCP_TOOL_TIMEOUT: &str = "900000";
+
 /// Run Claude Code once on `prompt` with only this test's fastpilot tools.
 async fn claude_session(prompt: &str, model: &str, replay: bool, addr: &str, token: &str) -> Session {
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "fastpilot".into());
@@ -956,6 +974,8 @@ async fn claude_session(prompt: &str, model: &str, replay: bool, addr: &str, tok
         .args(["--setting-sources", "user"])
         // Only fastpilot: no shell, file or web tools for an unattended agent.
         .args(["--tools", "", "--allowedTools", "mcp__fastpilot", "--permission-mode", "dontAsk", "--no-session-persistence"])
+        // PW1: a step may wait up to 14 minutes for the person's password.
+        .env("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1072,6 +1092,7 @@ async fn run_case(case: &Case, opts: &Options, passed_on_retry: bool, devices: &
         started: std::sync::atomic::AtomicBool::new(false),
         infra: Mutex::new(None),
         no_code: Mutex::new(None),
+        no_password: Mutex::new(None),
     });
     // Only this test's Claude Code may connect: a random token it passes to the bridge.
     let token: String = (0..2)
@@ -1158,7 +1179,7 @@ async fn run_case(case: &Case, opts: &Options, passed_on_retry: bool, devices: &
         // when nobody typed the one-time code: the test ends there (Explore would ask for it again).
         let verdict = lock(&agent.verdict).clone();
         let replay_failed = agent.replay_failed.load(std::sync::atomic::Ordering::SeqCst);
-        let no_code = lock(&agent.no_code).is_some();
+        let no_code = lock(&agent.no_code).is_some() || lock(&agent.no_password).is_some();
         if role == crate::models::Role::Replay && replay_failed && !no_code && !verdict.as_ref().is_some_and(|v| v.0) && forced.is_none() {
             role = crate::models::Role::Explore;
             let next = crate::models::label(&pick_role(role).0);
@@ -1217,8 +1238,14 @@ async fn run_case(case: &Case, opts: &Options, passed_on_retry: bool, devices: &
         forced_class = Some(Class::Setup);
         notes = code_not_typed(&case.text, code);
     }
+    // PW1: the person ended the wait for the password: that line, a setup problem, never retried.
+    let no_password = lock(&agent.no_password).clone();
+    if let Some(line) = &no_password {
+        forced_class = Some(Class::Setup);
+        notes.clone_from(line);
+    }
     // It never ran (no browser, the agent could not start): not a failure of the test (FastTest M3).
-    let could_not_run = forced_class == Some(Class::Infra) && (turns == 0 || start_failed) || no_code.is_some();
+    let could_not_run = forced_class == Some(Class::Infra) && (turns == 0 || start_failed) || no_code.is_some() || no_password.is_some();
     let (class, report) = match fp.finish_test(&case.id, passed, &notes, passed_on_retry, could_not_run).await {
         Ok(f) => {
             // E8: the run's report says which model really ran (one line).
@@ -1298,9 +1325,10 @@ async fn attempt(case: &Case, opts: &Options, pool: &Pool, retry: bool, avoid: &
 
 /// What `case` needs before it can start, said at once instead of four failing attempts.
 fn cannot_start(case: &Case) -> Option<CaseResult> {
-    // V042: a missing secret is a setup problem.
+    // V042: a missing secret is a setup problem. PW1: unless a person started the run from the
+    // dashboard: then it asks for it at the step that types it (a schedule still stops here).
     let missing = missing_secrets(case);
-    if !missing.is_empty() {
+    if !missing.is_empty() && !fastpilot_core::asks::asking() {
         return Some(CaseResult::needs_secrets(case, &missing));
     }
     // E1: a one-time code nobody here can give (no dashboard where a person types it, no inbox to
@@ -1833,6 +1861,7 @@ mod tests {
             started: std::sync::atomic::AtomicBool::new(false),
             infra: Mutex::new(None),
             no_code: Mutex::new(None),
+            no_password: Mutex::new(None),
         };
         let names = |tools: Vec<Value>| tools.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect::<Vec<_>>();
         assert!(names(Agent::tools(Some(&side))).contains(&"step".to_owned()) && !names(Agent::tools(None)).contains(&"step".to_owned()));

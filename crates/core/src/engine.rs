@@ -684,11 +684,11 @@ async fn run_one(d: &dyn Driver, sid: &str, step: &Step, index: usize, ctx: &Ctx
     let before = if tap_like(step) { d.snapshot().await.ok() } else { None };
     let res = exec(d, step, ctx).await;
     // PW1: the first check after a password was typed says whether the page took it.
-    if matches!(step.unconfirmed(), Step::AssertVisible { .. } | Step::AssertNotVisible { .. }) && crate::asks::waiting_check() {
+    if matches!(step.unconfirmed(), Step::AssertVisible { .. } | Step::AssertNotVisible { .. }) && crate::asks::waiting_check(session_key(d)) {
         let snap = d.snapshot().await.ok();
         let field = snap.as_ref().map(|s| s.entries.iter().any(|e| e.node.secure));
         let said = snap.map(|s| s.entries.iter().filter(|e| e.node.role == "alert").map(|e| e.node.name.clone()).collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty());
-        crate::asks::checked(res.is_ok(), field, said.as_deref());
+        crate::asks::checked(session_key(d), res.is_ok(), field, said.as_deref());
     }
     match (before, &res) {
         (Some(b), Ok(_)) => {
@@ -1431,6 +1431,11 @@ fn holds_app_secret(ctx: &Ctx, text: &str) -> bool {
         || (!crate::dsl::var_names(text).is_empty() && crate::dsl::substitute_for_check(text, &vars).is_ok_and(|t| crate::dsl::holds_app_secret(&t)))
 }
 
+/// PW1 (Security L7): a session's key for what it typed: its driver (one per session).
+fn session_key(d: &dyn Driver) -> usize {
+    d as *const dyn Driver as *const () as usize
+}
+
 /// S-1 for typing: the field's own document (also inside an iframe, M1) is the app's own site,
 /// and on a phone the app itself is in front (D07-L3).
 async fn typed_where(d: &dyn Driver, into: &Selector) -> Result<()> {
@@ -1470,7 +1475,7 @@ async fn input_secret(d: &dyn Driver, step: &Step, ctx: &Ctx) -> Result<Option<S
         return Err(Error::Flow(if e.contains("nothing was typed") { e } else { format!("{e}; the page moved while fastpilot waited, so nothing was typed") }));
     }
     retry(input_timeout(d), || d.type_text(into, &value)).await?;
-    crate::asks::typed(asked, saved);
+    crate::asks::typed(session_key(d), asked, saved);
     Ok(None)
 }
 

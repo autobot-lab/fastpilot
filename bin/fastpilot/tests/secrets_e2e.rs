@@ -453,7 +453,6 @@ async fn chat_asks_the_missing_test_account_and_runs_the_check_again() {
     if !chrome() {
         return eprintln!("skipping: no Chrome");
     }
-    const RERUN: &str = "The test account is saved now. Run that check again with it.";
     let home = std::env::temp_dir().join(format!("fp-secrets-rerun-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("home");
@@ -466,9 +465,12 @@ async fn chat_asks_the_missing_test_account_and_runs_the_check_again() {
     ]);
     let (st, r) = ui.post("/api/apps", json!({ "action": "add", "name": "Demo", "targets": { "web": login } }));
     assert_eq!(st, 200, "{r}");
+    // `text` empty: only wait for the answer to the message sent before.
     let say = |text: &str, n: usize| {
-        let (st, r) = ui.post("/api/chat", json!({ "message": text }));
-        assert_eq!(st, 200, "{r}");
+        if !text.is_empty() {
+            let (st, r) = ui.post("/api/chat", json!({ "message": text }));
+            assert_eq!(st, 200, "{r}");
+        }
         let mut chat = Value::Null;
         for _ in 0..300 {
             chat = ui.get("/api/chat");
@@ -480,24 +482,40 @@ async fn chat_asks_the_missing_test_account_and_runs_the_check_again() {
         chat["messages"][n - 1].clone()
     };
 
-    let bot = say("Check the login", 2);
-    let cards = bot["proposals"].as_array().cloned().unwrap_or_default();
-    assert_eq!(cards.len(), 1, "{bot}");
-    let c = &cards[0];
-    assert_eq!((c["kind"].as_str(), c["open"].as_str(), c["status"].as_str(), c["rerun"].as_bool()), (Some("open"), Some("secrets"), Some("pending"), Some(true)), "{bot}");
-    assert_eq!(c["names"], json!(["TEST_USER", "TEST_PASSWORD"]), "{bot}");
-    assert!(bot["text"].as_str().unwrap_or("").contains("not run") && bot["page_attempts"].as_array().is_none_or(Vec::is_empty), "{bot}");
-
-    // What the card's dialogs and its button do: save both for the app, mark it, send the sentence.
-    for (name, value) in [("TEST_USER", "a@b.com"), ("TEST_PASSWORD", "rahasia123")] {
-        let (st, r) = ui.post("/api/secrets", json!({ "action": "set", "name": name, "value": value }));
-        assert_eq!(st, 200, "{r}");
-    }
-    let (st, r) = ui.post("/api/chat/decide", json!({ "id": c["id"], "apply": true }));
+    // PW1 (v0.7.7): the run waits at the step that types each one and the dashboard asks for it
+    // (the card, PR 3); once the page took them they are saved for the app (F2 option A).
+    let (st, r) = ui.post("/api/chat", json!({ "message": "Check the login" }));
     assert_eq!(st, 200, "{r}");
-    let bot = say(RERUN, 4);
+    for (name, value) in [("TEST_USER", "a@b.com"), ("TEST_PASSWORD", "rahasia123")] {
+        let mut id = None;
+        for _ in 0..300 {
+            let asks = ui.get("/api/asks");
+            if let Some(a) = asks["asks"].as_array().into_iter().flatten().find(|a| a["name"] == name) {
+                id = a["id"].as_str().map(str::to_owned);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let id = id.unwrap_or_else(|| panic!("{name} was not asked: {}", ui.get("/api/chat")));
+        let (st, r) = ui.post("/api/asks", json!({ "action": "answer", "id": id, "value": value, "remember": true }));
+        assert!(st == 200 && !r.to_string().contains(value), "{st} {r}");
+    }
+    let bot = say("", 2);
     assert!(bot["text"].as_str().unwrap_or("").contains("Correct login: passed"), "{bot}");
-    assert!(bot["proposals"].as_array().is_none_or(Vec::is_empty), "{bot}");
+    assert!(bot["proposals"].as_array().is_none_or(Vec::is_empty), "no password card or dialog any more: {bot}");
+    let mut lines = Vec::new();
+    for _ in 0..50 {
+        lines = ui.get("/api/asks")["ended"].as_array().cloned().unwrap_or_default();
+        if lines.len() >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(lines.iter().all(|l| l["line"].as_str().unwrap_or("").starts_with("Signed in. Password saved for Demo")), "{lines:?}");
+    // The same check again: nothing is asked, the saved account signs in.
+    let bot = say("Check the login", 4);
+    assert!(bot["text"].as_str().unwrap_or("").contains("Correct login: passed"), "{bot}");
+    assert!(ui.get("/api/asks")["asks"].as_array().is_none_or(Vec::is_empty));
     let chat = ui.get("/api/chat").to_string();
     assert!(!chat.contains("rahasia123"), "the value never shows in Chat");
     let config = std::fs::read_to_string(home.join(".fastpilot/config.toml")).unwrap_or_default();
