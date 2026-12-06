@@ -2216,6 +2216,8 @@ function renderChat() {
     if (gone) log.append(h("li", { class: "msg bot resl" }, h("div", { class: "res mu", role: "status" }, h("span", { class: "rt" }, "Removed a queued message."))));
     foldLong(log);
   }
+  // PW1: the password card (and its lines) stays after the chat's messages.
+  drawAsks();
   if (chatNotice && chatNotice.key === draftKey()) {
     log.append(h("li", { class: "msg bot" }, h("div", { class: "res", role: "status" }, h("span", { class: "rk", "aria-hidden": "true" }, icon("stop", "sm")), h("span", { class: "rt" }, chatNotice.message)),
       chatNotice.next ? h("p", { class: "md" }, chatNotice.next) : null));
@@ -2271,6 +2273,196 @@ function showCode(a) {
   dock.prepend(el);
   input.focus();
 }
+
+// PW1 (v0.7.7): a run waits at the step that needs a password nobody saved. One card in the chat
+// that started it (design pw1-password-card-2026-12-02): which app, where it is typed (from the app
+// record), the session's screen, one masked field, Remember on this Mac. The value goes to its own
+// endpoint (/api/asks), never to /api/chat; no variable name is shown.
+let pwAsks = [], pwEnded = [], pwTimer = null;
+const pwCards = new Map(); // ask id -> { el, input, submit }
+const pwSending = new Map(); // ask id -> line while the run has not answered
+const pwBox = h("div", { id: "pw-asks", class: "pw-asks" });
+const pwLi = h("li", { class: "msg bot pwli" }, pwBox);
+const pwMine = (chat) => !chat || chat === chatId;
+
+async function pollAsks() {
+  clearTimeout(pwTimer);
+  pwTimer = null;
+  let v = null;
+  try { v = await api("/api/asks"); } catch (_) { v = null; }
+  if (v) {
+    pwAsks = v.asks || [];
+    pwEnded = v.ended || [];
+    pwTitle(pwAsks.length);
+    pwBanner();
+    if (document.getElementById("chat-root")) drawAsks();
+  }
+  pwTimer = setTimeout(pollAsks, document.getElementById("chat-root") ? 1500 : 4000);
+}
+
+// The browser tab says a password is needed, also while another page or tab is in front.
+const pwBaseTitle = document.title;
+function pwTitle(n) {
+  document.title = n ? `(${n}) Password needed · ${pwBaseTitle}` : pwBaseTitle;
+}
+
+// Off the chat (Live, Device, other pages): one line with the way to the card.
+function pwBanner() {
+  const here = document.getElementById("chat-root") && pwAsks.some((a) => pwMine(a.chat));
+  let el = document.getElementById("pw-banner");
+  if (!pwAsks.length || here) { el?.remove(); return; }
+  const a = pwAsks[0];
+  if (!el) {
+    el = h("div", { id: "pw-banner", class: "take-banner pw-banner", role: "status" });
+    document.getElementById("main")?.prepend(el);
+  }
+  if (el.dataset.id === a.id) return;
+  el.dataset.id = a.id;
+  const to = a.chat ? `#/agents/${encodeURIComponent(chatAgent || "default")}/chat/${encodeURIComponent(a.chat)}` : `#/agents/${encodeURIComponent(chatAgent || "default")}/chat`;
+  el.replaceChildren(h("span", { class: "pw-dot", "aria-hidden": "true" }),
+    h("span", {}, h("b", {}, "Waiting for your password"), ` for ${a.app_name}.`),
+    h("a", { class: "btn sm p", href: to }, "Enter password"));
+}
+
+function drawAsks() {
+  const log = document.getElementById("chat-log");
+  if (!log) return;
+  const mine = pwAsks.filter((a) => pwMine(a.chat));
+  for (const [id, c] of pwCards) if (!mine.some((a) => a.id === id)) { c.el.remove(); pwCards.delete(id); }
+  for (const a of mine) {
+    const c = pwCards.get(a.id);
+    if (c) { pwUpdate(c, a); continue; }
+    if (pwSending.has(a.id)) continue;
+    pwCards.set(a.id, pwCard(a));
+  }
+  const lines = pwEnded.filter((e) => pwMine(e.chat));
+  for (const id of [...pwSending.keys()]) if (lines.some((e) => e.id === id)) pwSending.delete(id);
+  const kids = [...pwCards.values()].map((c) => c.el);
+  pwBox.replaceChildren(...lines.map(pwLine), ...[...pwSending.values()].map((t) => pwResult(t, false)), ...kids.map((k) => h("div", { class: "pwrow" }, k)));
+  if (!pwBox.childNodes.length) { pwLi.remove(); return; }
+  if (pwLi.parentNode !== log || log.lastChild !== pwLi) {
+    const keep = pwBox.contains(document.activeElement) ? document.activeElement : null;
+    log.append(pwLi);
+    keep?.focus();
+  }
+}
+
+function pwResult(text, bad, button) {
+  return h("div", { class: "res" + (bad ? " bd" : " mu"), role: "status" },
+    h("span", { class: "rk", "aria-hidden": "true" }, icon(bad ? "stop" : "lock", "sm")),
+    h("span", { class: "rt" }, text), button || null);
+}
+
+// How an ask ended, one line; Stop, 10 minutes and 3 tries offer Ask again (the check runs again).
+function pwLine(e) {
+  const again = ["cancel", "expired", "tries"].includes(e.result);
+  const btn = again ? h("button", { type: "button", class: "btn sm rundo", onclick: async () => {
+    if (e.result === "tries") { try { await api("/api/asks", { action: "again", app: e.app, name: e.name }); } catch (err) { toast(err.message); return; } }
+    chatSend("Run that check again.");
+  } }, "Ask again") : null;
+  return pwResult(e.line, ["rejected", "cancel", "expired", "tries", "moved"].includes(e.result), btn);
+}
+
+function pwCard(a) {
+  const k = a.card || {};
+  const user = k.field === "user";
+  const input = h("input", { type: user ? "text" : "password", class: "pw-in", autocomplete: "off", autocapitalize: "off", spellcheck: "false", "aria-label": user ? "User name (email)" : "Password", placeholder: user ? "name@company.com" : "Password", "data-lpignore": "true", "data-1p-ignore": "true" });
+  const submit = h("button", { type: "button", class: "btn p pw-submit", "aria-disabled": "true" }, "Submit");
+  let remember = true, kept = 0;
+  const helper = h("p", { class: "s" }, "fastpilot types it for this app's tests without asking again.");
+  const box = h("button", { type: "button", class: "pw-cb on", role: "checkbox", "aria-checked": "true", "aria-label": "Remember on this Mac" }, icon("check", "sm"));
+  box.onclick = () => {
+    remember = !remember;
+    box.classList.toggle("on", remember);
+    box.setAttribute("aria-checked", String(remember));
+    helper.textContent = remember ? "fastpilot types it for this app's tests without asking again." : "Used for this run only. fastpilot forgets it when the run ends.";
+  };
+  const eye = user ? null : h("button", { type: "button", class: "pw-eye", "aria-label": "Show password", "aria-pressed": "false" }, "Show");
+  if (eye) eye.onclick = () => {
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    eye.textContent = show ? "Hide" : "Show";
+    eye.setAttribute("aria-label", show ? "Hide password" : "Show password");
+    eye.setAttribute("aria-pressed", String(show));
+  };
+  const ready = () => input.value.length > 0 && !k.moved;
+  const state = () => submit.setAttribute("aria-disabled", ready() ? "false" : "true");
+  input.addEventListener("input", () => {
+    state();
+    // The wait counts from the last key (10 minutes, 14 at most).
+    if (Date.now() - kept > 5000) { kept = Date.now(); api("/api/asks", { action: "keep", id: a.id }).catch(() => {}); }
+  });
+  const go = async () => {
+    if (!ready() || submit.dataset.busy) return;
+    submit.dataset.busy = "1";
+    submit.replaceChildren(h("span", { class: "spin sm", "aria-hidden": "true" }), "Sending…");
+    try {
+      await api("/api/asks", { action: "answer", id: a.id, value: input.value, remember });
+      input.value = "";
+      pwSending.set(a.id, user ? "User name sent." : "Password sent. Signing in…");
+      pwCards.get(a.id)?.el.remove();
+      pwCards.delete(a.id);
+      drawAsks();
+      document.getElementById("chat-input")?.focus();
+    } catch (e) {
+      delete submit.dataset.busy;
+      submit.replaceChildren("Submit");
+      err.textContent = /already|too late/i.test(e.message) ? e.message : "Couldn't send the password. Check that fastpilot is still running, then press Submit again.";
+      err.hidden = false;
+    }
+  };
+  submit.addEventListener("click", go);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); go(); } });
+  const cancel = h("button", { type: "button", class: "btn pw-ghost", onclick: async () => {
+    try { await api("/api/asks", { action: "cancel", id: a.id }); } catch (e) { toast(e.message); }
+    pwCards.get(a.id)?.el.remove();
+    pwCards.delete(a.id);
+    pollAsks();
+  } }, "Cancel");
+  const err = h("p", { class: "pw-err", role: "alert", hidden: true });
+  const pill = h("span", { class: "pw-pill", role: "status" }, h("span", { class: "spin sm", "aria-hidden": "true" }), h("span", { "aria-hidden": "true" }, "Waiting for you"), h("span", { class: "sr" }, `Waiting for your ${user ? "user name" : "password"} for ${a.app_name}`));
+  const tries = a.try > 1 ? h("div", { class: "pwb bad" }, icon("alert", "sm"), h("span", {}, h("b", {}, "The sign-in didn't work. "), `Try ${a.try} of ${a.tries}. Enter it again. fastpilot stops after ${a.tries} tries so the account is not locked.`)) : null;
+  const moved = k.moved ? h("div", { class: "pwb bad" }, icon("alert", "sm"), h("span", {}, `The sign-in page moved to ${pwHost(k.url)}. fastpilot only types passwords on ${k.typed_on}. Cancel, or sign in yourself in Live.`)) : null;
+  const signing = k.signing_in_as ? h("div", { class: "pw-as" }, "Signing in as ", h("b", {}, k.signing_in_as), h("a", { class: "lnk", href: "#/settings/secrets" }, "Change")) : null;
+  const field = h("div", { class: "pw-fl" }, h("label", { class: "pw-lb" }, user ? "User name (email)" : "Password"), h("div", { class: "pw-inp" }, input, eye));
+  const rememberRow = user ? null : h("div", { class: "pw-chk" }, box, h("div", {}, h("b", {}, "Remember on this Mac"), helper));
+  const pv = h("div", { class: "pv" });
+  const el = h("section", { class: "pwc" + (tries || moved ? " bad" : ""), "aria-label": k.title || "Enter the password" },
+    h("div", { class: "hd" }, h("span", { class: "ico", "aria-hidden": "true" }, icon("lock")),
+      h("div", { class: "tt" }, h("b", {}, k.title || "Enter the password to sign in"), h("small", {}, "Typed only on ", h("span", { class: "host" }, k.typed_on || ""))), pill),
+    h("div", { class: "bd" }, moved, tries, signing, field, err, rememberRow, pv),
+    h("div", { class: "ft" }, h("span", { class: "sh" }, icon("shield", "sm"), "This password is not added to the chat."), h("div", { class: "btns" }, cancel, submit)));
+  const c = { el, input, submit, pv, previewKey: null };
+  pwUpdate(c, a);
+  // F1: the card never takes focus from a message being typed in the Chat box.
+  const chatBox = document.getElementById("chat-input");
+  if (!(chatBox && (document.activeElement === chatBox || chatBox.value))) queueMicrotask(() => { if (input.isConnected) input.focus(); });
+  return c;
+}
+
+function pwHost(u) {
+  try { return new URL(u).host || u; } catch (_) { return u || "another address"; }
+}
+
+// The session's screen while the card waits (Live frames; shown, never stored).
+function pwUpdate(c, a) {
+  const p = (a.card || {}).preview;
+  const key = p && document.visibilityState === "visible" ? `${p.pid}:${p.session}` : null;
+  if (c.previewKey === key) return;
+  c.previewKey = key;
+  if (!key) {
+    c.pv.replaceChildren(h("div", { class: "pvh" }, h("span", { class: "t" }, icon("globe", "sm"), "Preview")),
+      h("div", { class: "pvb none" }, h("b", {}, "No preview yet"), h("span", {}, "fastpilot opens the page when you press Submit.")));
+    return;
+  }
+  const url = (a.card || {}).url || "";
+  c.pv.replaceChildren(h("div", { class: "pvh" }, h("span", { class: "t" }, icon("globe", "sm"), "Sign-in page"), h("span", { class: "a" + ((a.card || {}).moved ? " mis" : "") }, url.replace(/^https?:\/\//, ""))),
+    h("div", { class: "pvb web" }, h("img", { alt: "The sign-in page now (preview only)", src: `/api/live/frames?pid=${p.pid}&session=${encodeURIComponent(p.session)}&fps=1&w=640` })),
+    h("div", { class: "pvf" }, "Preview only · updated just now"));
+}
+
+document.addEventListener("visibilitychange", () => { for (const [id, c] of pwCards) { const a = pwAsks.find((x) => x.id === id); if (a) pwUpdate(c, a); } });
+pollAsks();
 
 // ---- Schedules (C3, D5) ----
 let schedData = null, schedBusy = false, schedForm = null; // schedForm: null | { id?, ... }

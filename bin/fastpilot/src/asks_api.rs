@@ -41,7 +41,10 @@ static TRIED: LazyLock<Mutex<HashMap<(String, String), u32>>> = LazyLock::new(De
 /// value.
 static ENDED: LazyLock<Mutex<Vec<Value>>> = LazyLock::new(Default::default);
 /// The asks seen waiting, to tell one that ran out (no answer, no Cancel) from one answered.
-static SEEN: LazyLock<Mutex<HashMap<String, (String, String, String)>>> = LazyLock::new(Default::default);
+static SEEN: LazyLock<Mutex<HashMap<String, Seen>>> = LazyLock::new(Default::default);
+
+/// A waiting ask's chat, app and name.
+type Seen = (String, String, String);
 
 fn lock<T>(m: &'static LazyLock<Mutex<T>>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
