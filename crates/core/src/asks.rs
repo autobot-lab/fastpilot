@@ -79,8 +79,9 @@ impl Outcome {
     }
 }
 
-/// Wait for the person to enter the password `name` in the dashboard.
-pub fn ask(name: &str) -> Result<Answer, String> {
+/// Wait for the person to enter the password `name` in the dashboard. `at`: the address of the
+/// page it will be typed on (shown under the card's preview, PW1 F6).
+pub fn ask(name: &str, at: Option<&str>) -> Result<Answer, String> {
     let Some(dir) = crate::codes::dir().filter(|_| asking()) else { return Err(no_one(name)) };
     let Some(scope) = crate::secrets::scope() else {
         return Err(format!("setup needed: the test needs the password {name}; no app is in use, so fastpilot does not ask for it; nothing was typed"));
@@ -93,6 +94,9 @@ pub fn ask(name: &str) -> Result<Answer, String> {
         "app": scope.app,
         "site": site,
         "chat": std::env::var("FASTPILOT_CHAT").unwrap_or_default(),
+        // The card shows this run's session screen as the preview (Live frames of this process).
+        "pid": std::process::id(),
+        "url": at.unwrap_or(""),
     });
     // Tests shorten the wait; nothing lengthens it.
     let wait = std::env::var("FASTPILOT_CODE_WAIT_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis).map_or(WAIT, |w| w.min(WAIT));
@@ -178,6 +182,10 @@ pub struct Asked {
     pub site: String,
     pub chat: String,
     pub until_ms: u64,
+    /// The asking run's process, for the preview (Live frames).
+    pub pid: u32,
+    /// The page's address when it asked (not trusted for anything but display).
+    pub url: String,
 }
 
 /// The passwords runs wait for now in `dir`, oldest first. An answer whose ask is gone is removed.
@@ -207,7 +215,8 @@ pub fn pending(dir: &Path) -> Vec<Asked> {
             continue;
         }
         let clean = |k: &str| v[k].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(120).collect::<String>();
-        out.push(Asked { id: id.to_owned(), name: name.to_owned(), test: clean("test"), app: clean("app"), site: clean("site"), chat: clean("chat"), until_ms: until });
+        let url: String = v["url"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(300).collect();
+        out.push(Asked { id: id.to_owned(), name: name.to_owned(), test: clean("test"), app: clean("app"), site: clean("site"), chat: clean("chat"), until_ms: until, pid: v["pid"].as_u64().unwrap_or(0) as u32, url });
     }
     out.sort_by_key(|a| a.until_ms);
     out

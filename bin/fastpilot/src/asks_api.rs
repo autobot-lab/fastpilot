@@ -37,8 +37,11 @@ struct Given {
 
 static GIVEN: LazyLock<Mutex<HashMap<String, Given>>> = LazyLock::new(Default::default);
 static TRIED: LazyLock<Mutex<HashMap<(String, String), u32>>> = LazyLock::new(Default::default);
-/// How the latest asks ended: `{id, chat, result, line}` (newest last, at most 50). No value.
+/// How the latest asks ended: `{id, chat, app, name, result, line}` (newest last, at most 50). No
+/// value.
 static ENDED: LazyLock<Mutex<Vec<Value>>> = LazyLock::new(Default::default);
+/// The asks seen waiting, to tell one that ran out (no answer, no Cancel) from one answered.
+static SEEN: LazyLock<Mutex<HashMap<String, (String, String, String)>>> = LazyLock::new(Default::default);
 
 fn lock<T>(m: &'static LazyLock<Mutex<T>>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -57,9 +60,10 @@ fn tries(app: &str, name: &str) -> u32 {
 }
 
 fn ended(id: &str, chat: &str, result: &str, line: String) {
+    let (app, name) = lock(&SEEN).get(id).map(|s| (s.1.clone(), s.2.clone())).unwrap_or_default();
     let mut e = lock(&ENDED);
     e.retain(|x| x["id"] != id);
-    e.push(json!({ "id": id, "chat": chat, "result": result, "line": line }));
+    e.push(json!({ "id": id, "chat": chat, "app": app, "name": name, "result": result, "line": line }));
     let extra = e.len().saturating_sub(50);
     e.drain(..extra);
 }
@@ -67,7 +71,22 @@ fn ended(id: &str, chat: &str, result: &str, line: String) {
 /// One round of the watcher: stop asks past 3 tries, and act on how asks ended.
 pub fn tick() {
     let dir = dir();
-    for a in asks::pending(&dir) {
+    let waiting = asks::pending(&dir);
+    for a in &waiting {
+        lock(&SEEN).insert(a.id.clone(), (a.chat.clone(), a.app.clone(), a.name.clone()));
+    }
+    // An ask gone with no answer, no Cancel and no stop by tries ran out of time.
+    let gone: Vec<(String, String)> = lock(&SEEN).iter().filter(|(id, _)| !waiting.iter().any(|a| &a.id == *id)).map(|(id, s)| (id.clone(), s.0.clone())).collect();
+    for (id, chat) in gone {
+        let answered = lock(&GIVEN).contains_key(&id) || lock(&ENDED).iter().any(|e| e["id"] == id.as_str());
+        if !answered {
+            ended(&id, &chat, "expired", "Stopped: waited 10 minutes for the password.".into());
+        }
+        if !lock(&GIVEN).contains_key(&id) {
+            lock(&SEEN).remove(&id);
+        }
+    }
+    for a in waiting {
         if tries(&a.app, &a.name) >= TRIES && asks::cancel(&dir, &a.id, true).is_ok() {
             ended(&a.id, &a.chat, "tries", asks::THREE_TRIES.into());
         }
@@ -101,6 +120,7 @@ pub fn tick() {
             _ => "Password used for this run only.".into(),
         };
         ended(&id, &g.chat, &result, line);
+        lock(&SEEN).remove(&id);
     }
     // A value whose run is gone without a word is forgotten (L6).
     let alive: Vec<String> = asks::pending(&dir).into_iter().map(|a| a.id).collect();
@@ -123,11 +143,57 @@ pub async fn list(Query(q): Query<HashMap<String, String>>) -> Response {
         .filter(|a| mine(&a.chat))
         .map(|a| {
             let t = tries(&a.app, &a.name);
-            json!({ "id": a.id, "name": a.name, "test": a.test, "app": a.app, "app_name": app_name(&a.app), "site": a.site, "chat": a.chat, "until_ms": a.until_ms, "try": t + 1, "tries": TRIES })
+            let card = card_of(&a);
+            json!({ "id": a.id, "name": a.name, "test": a.test, "app": a.app, "app_name": app_name(&a.app), "site": a.site, "chat": a.chat, "until_ms": a.until_ms, "try": t + 1, "tries": TRIES, "card": card })
         })
         .collect();
     let ended: Vec<Value> = lock(&ENDED).iter().filter(|e| mine(e["chat"].as_str().unwrap_or(""))).cloned().collect();
     axum::Json(json!({ "asks": asks, "ended": ended })).into_response()
+}
+
+/// What the card shows besides the ask (PW1 PR 3), all from this dashboard's own records:
+/// - `title`: the app's full saved name; a name fastpilot made up gives the general title;
+/// - `typed_on`: where it is typed, from the app record (never from the page);
+/// - `field`: `password`, or `user` for a user name;
+/// - `signing_in_as`: the app's saved user name next to a password (the person's own test account);
+/// - `url`, `moved`: the page's address, and whether it is not the app's own site (Submit off);
+/// - `preview`: the asking run's session for the Live frames, when there is exactly one.
+fn card_of(a: &asks::Asked) -> Value {
+    let app = crate::apps::get(&a.app);
+    let name = app.as_ref().map(|x| x.name.clone()).unwrap_or_default();
+    let made_up = name.is_empty() || ["Your website", "Demo"].contains(&name.as_str());
+    let user = ["USER", "EMAIL", "LOGIN"].iter().any(|w| a.name.contains(w)) && !a.name.contains("PASS");
+    let web = app.as_ref().and_then(|x| x.targets.web.clone());
+    let typed_on = match (&web, app.as_ref().and_then(|x| x.targets.android.clone()), app.as_ref().and_then(|x| x.targets.ios.clone())) {
+        (Some(w), _, _) => match url::Url::parse(w) {
+            Ok(u) if u.scheme() == "file" => format!("this Mac's file {}", u.path().rsplit('/').next().unwrap_or("")),
+            Ok(u) => format!("{}://{}", u.scheme(), u.host_str().unwrap_or("")),
+            Err(_) => w.clone(),
+        },
+        (None, Some(p), _) | (None, None, Some(p)) => format!("the {p} app"),
+        _ => "this app's own site".into(),
+    };
+    let moved = match (web.as_deref().and_then(|w| url::Url::parse(w).ok()), url::Url::parse(&a.url).ok()) {
+        (Some(w), Some(at)) if w.scheme() != "file" => at.host_str() != w.host_str() || at.scheme() != w.scheme(),
+        _ => false,
+    };
+    let signing_in_as = if user {
+        None
+    } else {
+        let guess = a.name.replace("PASSWORD", "USER").replace("PASS", "USER");
+        [guess.as_str(), "TEST_USER"].iter().find_map(|n| fastpilot_core::secrets::get(&a.app, n))
+    };
+    let sessions: Vec<String> = fastpilot_core::live::read_all().into_iter().filter(|p| p.pid == a.pid && a.pid != 0).flat_map(|p| p.sessions).map(|s| s.id).collect();
+    let preview = (sessions.len() == 1).then(|| json!({ "pid": a.pid, "session": sessions[0] }));
+    json!({
+        "title": if user { if made_up { "Enter the user name to sign in".to_owned() } else { format!("Enter the user name for {name}") } } else if made_up { "Enter the password to sign in".to_owned() } else { format!("Enter the password for {name}") },
+        "typed_on": typed_on,
+        "field": if user { "user" } else { "password" },
+        "signing_in_as": signing_in_as,
+        "url": a.url,
+        "moved": moved,
+        "preview": preview,
+    })
 }
 
 fn refuse(status: StatusCode, why: &str) -> Response {
