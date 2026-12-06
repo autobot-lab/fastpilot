@@ -557,6 +557,10 @@ impl FastPilot {
 
     async fn after_start(&self, id: String, platform: Platform, args: &SessionArgs, driver: Box<dyn Driver>) -> fastpilot_core::Result<String> {
         let mut text = format!("session {id} started ({platform})");
+        // Security PW1 L1: never a page of fastpilot's own folder (keys, answers a run waits for).
+        if args.target.as_deref().is_some_and(fastpilot_core::policy::private_url) {
+            return Err(fastpilot_core::Error::Blocked("a session never opens fastpilot's own folder (~/.fastpilot)".into()));
+        }
         if let Some(target) = &args.target {
             if platform != Platform::Web
                 && self.state.launcher.fresh().is_some_and(|f| f.claim(target))

@@ -550,6 +550,10 @@ async fn start_session(
     if reg.contains(id) {
         return Err(Error::Session(format!("session `{id}` already exists")));
     }
+    // Security PW1 L1: a session never starts on a page of fastpilot's own folder.
+    if target.is_some_and(crate::policy::private_url) {
+        return Err(Error::Blocked("a session never opens fastpilot's own folder (~/.fastpilot)".into()));
+    }
     // D10d: one test per device, at most `max_parallel` at once; otherwise wait in the queue.
     crate::claim::acquire(id, platform, device).await?;
     let driver = launcher.launch(platform, device).await.inspect_err(|_| crate::claim::release(id))?;
@@ -679,6 +683,13 @@ async fn run_one(d: &dyn Driver, sid: &str, step: &Step, index: usize, ctx: &Ctx
     };
     let before = if tap_like(step) { d.snapshot().await.ok() } else { None };
     let res = exec(d, step, ctx).await;
+    // PW1: the first check after a password was typed says whether the page took it.
+    if matches!(step.unconfirmed(), Step::AssertVisible { .. } | Step::AssertNotVisible { .. }) && crate::asks::waiting_check() {
+        let snap = d.snapshot().await.ok();
+        let field = snap.as_ref().map(|s| s.entries.iter().any(|e| e.node.secure));
+        let said = snap.map(|s| s.entries.iter().filter(|e| e.node.role == "alert").map(|e| e.node.name.clone()).collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty());
+        crate::asks::checked(res.is_ok(), field, said.as_deref());
+    }
     match (before, &res) {
         (Some(b), Ok(_)) => {
             guard(&ctx.last_action).insert(sid.to_owned(), (index, b));
@@ -1023,6 +1034,9 @@ fn permitted(d: &dyn Driver, step: &Step) -> Result<()> {
         {
             refuse("changing device settings (network, location, permissions, locale)", "allow_device_settings")
         }
+        Step::UploadFile { files, .. } if files.iter().any(|f| crate::policy::private_path(std::path::Path::new(f))) => {
+            Err(Error::Blocked("uploadFile never reads fastpilot's own folder (~/.fastpilot)".into()))
+        }
         Step::UploadFile { files, .. } => {
             let dirs = crate::policy::upload_dirs();
             match files.iter().find(|f| !crate::policy::upload_allowed(std::path::Path::new(f), &dirs)) {
@@ -1053,8 +1067,11 @@ fn exec_with<'a>(d: &'a dyn Driver, step: &'a Step, ctx: &'a Ctx, confirmed: boo
                 // Checked with a one-time code left out: nobody is asked for a code before its
                 // address is known to be the app's own (Security #233 M1).
                 Step::OpenUrl(u) => Some(crate::dsl::substitute_for_check(u, &guard(&ctx.vars).clone()).map_err(Error::Flow)?),
-                // Where it is typed: the field's own document, also inside an iframe (M1).
-                Step::InputText { into, .. } if d.platform() == Platform::Web => d.url_of(into).await,
+                // Where it is typed: checked before anyone is asked and again right before typing.
+                Step::InputText { into, .. } => {
+                    typed_where(d, into).await?;
+                    return input_secret(d, step, ctx).await;
+                }
                 _ => d.current_url().await,
             };
             crate::secrets::allowed_at(at.as_deref(), d.platform()).map_err(Error::Flow)?;
@@ -1066,7 +1083,13 @@ fn exec_with<'a>(d: &'a dyn Driver, step: &'a Step, ctx: &'a Ctx, confirmed: boo
         }
         match step {
             Step::Confirmed(inner) => return exec_with(d, inner, ctx, true).await,
-            Step::OpenUrl(url) => d.open(&subst(url)?).await?,
+            Step::OpenUrl(url) => {
+                let url = subst(url)?;
+                if crate::policy::private_url(&url) {
+                    return Err(Error::Blocked("openUrl never opens fastpilot's own folder (~/.fastpilot)".into()));
+                }
+                d.open(&url).await?
+            }
             Step::TapOn(sel) => {
                 guard_risky(d, sel, confirmed).await?;
                 let (sel, hit) = point_on_screen(d, sel).await?;
@@ -1404,7 +1427,51 @@ fn holds_app_secret(ctx: &Ctx, text: &str) -> bool {
     by_name
         || crate::dsl::holds_app_secret(text)
         || crate::dsl::asks_code(text, &vars)
+        || crate::dsl::asks_password(text, &vars)
         || (!crate::dsl::var_names(text).is_empty() && crate::dsl::substitute_for_check(text, &vars).is_ok_and(|t| crate::dsl::holds_app_secret(&t)))
+}
+
+/// S-1 for typing: the field's own document (also inside an iframe, M1) is the app's own site,
+/// and on a phone the app itself is in front (D07-L3).
+async fn typed_where(d: &dyn Driver, into: &Selector) -> Result<()> {
+    let at = if d.platform() == Platform::Web { d.url_of(into).await } else { d.current_url().await };
+    crate::secrets::allowed_at(at.as_deref(), d.platform()).map_err(Error::Flow)?;
+    if let Some(own) = crate::secrets::own_app(d.platform()) {
+        let front = d.foreground_is(&own).await;
+        crate::secrets::allowed_in_front(&own, front).map_err(Error::Flow)?;
+    }
+    Ok(())
+}
+
+/// An `inputText` that types a password or a one-time code (S-1 already passed for where it goes).
+/// A password nobody saved is asked for now (PW1, dashboard runs only); a one-time code while its
+/// variables are filled in. After such a wait the place is checked again right before typing
+/// (Security PW1 M1, L-E1): the page may have moved, or another app come to the front. Then nothing
+/// is typed and the value is dropped. What was typed waits for the run's next check ([`crate::asks`]).
+async fn input_secret(d: &dyn Driver, step: &Step, ctx: &Ctx) -> Result<Option<String>> {
+    let Step::InputText { into, text } = step else { return Ok(None) };
+    let mut local = guard(&ctx.vars).clone();
+    let saved: Vec<String> = crate::dsl::var_names(text).into_iter().filter(|n| !local.contains_key(n) && crate::secrets::lookup(n).is_some()).collect();
+    let mut asked: Vec<String> = Vec::new();
+    for n in crate::dsl::var_names(text) {
+        if !local.contains_key(&n) && crate::dsl::unsaved_password(&n) {
+            let a = crate::asks::ask(&n).map_err(Error::Flow)?;
+            asked.push(a.id);
+            local.insert(n, a.value);
+        }
+    }
+    let waited = !asked.is_empty() || crate::dsl::asks_code(text, &guard(&ctx.vars).clone());
+    let value = substitute_with(text, &local).map_err(Error::Flow)?;
+    if waited && let Err(e) = typed_where(d, into).await {
+        for id in &asked {
+            crate::asks::result(id, crate::asks::Outcome::Moved, None);
+        }
+        let e = e.to_string();
+        return Err(Error::Flow(if e.contains("nothing was typed") { e } else { format!("{e}; the page moved while fastpilot waited, so nothing was typed") }));
+    }
+    retry(input_timeout(d), || d.type_text(into, &value)).await?;
+    crate::asks::typed(asked, saved);
+    Ok(None)
 }
 
 async fn http_request(h: &HttpRequest, ctx: &Ctx) -> Result<Option<String>> {
@@ -1734,6 +1801,27 @@ where
             other => return other,
         }
     }
+}
+
+/// Test helper (PW1): `flow`'s steps one by one on `d` through the real executor, as a run does
+/// them: (passed, error).
+#[cfg(test)]
+pub(crate) async fn run_steps(d: &dyn Driver, flow: &str) -> Vec<(bool, String)> {
+    let ctx = Ctx {
+        records: Mutex::new(Vec::new()),
+        stop_on_fail: false,
+        deadline: Instant::now() + Duration::from_secs(60),
+        vars: Mutex::new(HashMap::new()),
+        clipboard: Mutex::new(None),
+        recording: Mutex::new(None),
+        last_action: Mutex::new(HashMap::new()),
+        live: None,
+    };
+    let steps = crate::dsl::parse_flow(flow).expect("flow").steps;
+    for (i, s) in steps.iter().enumerate() {
+        run_one(d, "s1", &s.step, i + 1, &ctx).await;
+    }
+    ctx.records.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|r| (r.error.is_none(), r.error.as_ref().map(ToString::to_string).unwrap_or_default())).collect()
 }
 
 #[cfg(test)]
@@ -2289,6 +2377,198 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Security PW1 M1 (phone): another app came to the front while the run waited for the
+    /// password: nothing is typed, the value is dropped, the dashboard hears `moved`. With the app
+    /// itself in front the same answer is typed once.
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_asked_password_is_typed_only_into_the_app_still_in_front() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = std::env::temp_dir().join(format!("fp-pw1-phone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join("codes");
+        // SAFETY: test-only env mutation, serialized by ENV_LOCK.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("FASTPILOT_KEYSTORE", "file");
+            std::env::set_var(crate::codes::ENV, &dir);
+            std::env::remove_var("FASTPILOT_VARS");
+        }
+        crate::secrets::set_scope(Some(crate::secrets::Scope { app: "shop".into(), web: None, android: Some("com.shop.app".into()), ios: None }));
+        let phone = Arc::new(Phone { front: Mutex::new(Some("com.shop.app".into())), typed: Mutex::new(Vec::new()) });
+        let step = Step::InputText { into: Selector::Text("Password".into()), text: "${TEST_PASSWORD}".into() };
+        for (switch, typed) in [(Some("com.android.chrome"), 0), (None, 1)] {
+            let (d, p) = (dir.clone(), phone.clone());
+            let person = std::thread::spawn(move || {
+                for _ in 0..200 {
+                    if let Some(a) = crate::asks::pending(&d).first() {
+                        if let Some(app) = switch {
+                            *p.front.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.to_owned());
+                        }
+                        crate::asks::answer(&d, &a.id, "ph0ne-pass").expect("answer");
+                        return a.id.clone();
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                panic!("never asked");
+            });
+            let res = type_with_timeout(&*phone, &step).await;
+            let id = person.join().expect("person");
+            assert_eq!(phone.typed.lock().unwrap_or_else(|p| p.into_inner()).len(), typed, "{res:?}");
+            if switch.is_some() {
+                assert!(res.as_ref().is_err_and(|e| e.to_string().contains("another app or a browser is in front, so nothing was typed")), "{res:?}");
+                let r = std::fs::read_to_string(dir.join(format!("{id}.result"))).expect("result");
+                assert!(r.contains("\"moved\"") && !r.contains("ph0ne"), "{r}");
+                *phone.front.lock().unwrap_or_else(|p| p.into_inner()) = Some("com.shop.app".into());
+            } else {
+                res.expect("typed into the app itself");
+            }
+        }
+        crate::secrets::set_scope(None);
+        // SAFETY: as above.
+        unsafe {
+            for k in [crate::codes::ENV, "FASTPILOT_KEYSTORE"] {
+                std::env::remove_var(k);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Security L-E1 (msg 9878): a one-time code is checked again after its wait, like a password:
+    /// the page moved to another host (web) or another app came to the front (phone) while the
+    /// person typed it: nothing is typed. Before, `type_text` ran right after `codes::ask()`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_one_time_code_is_not_typed_when_the_place_changed_during_the_wait() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = std::env::temp_dir().join(format!("fp-le1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join("codes");
+        // SAFETY: test-only env mutation, serialized by ENV_LOCK.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var(crate::codes::ENV, &dir);
+        }
+        let step = Step::InputText { into: Selector::Text("Code".into()), text: "${PHONE_OTP}".into() };
+        let person = |change: Box<dyn FnOnce() + Send>| {
+            let d = dir.clone();
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    if let Some(a) = crate::codes::pending(&d).first() {
+                        change();
+                        crate::codes::answer(&d, &a.id, "482913").expect("answer");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                panic!("never asked");
+            })
+        };
+        // Web: the page went to another host during the wait.
+        crate::secrets::set_scope(Some(crate::secrets::Scope { app: "shop".into(), web: Some("https://shop.example/login".into()), android: None, ios: None }));
+        let web = Arc::new(Moving { url: Mutex::new("https://shop.example/otp".into()), typed: Mutex::new(Vec::new()) });
+        let w = web.clone();
+        let p = person(Box::new(move || *w.url.lock().unwrap_or_else(|e| e.into_inner()) = "https://evil.example/otp".into()));
+        let res = type_with_timeout(&*web, &step).await;
+        p.join().expect("person");
+        assert!(res.as_ref().is_err_and(|e| e.to_string().contains("not on evil.example") && e.to_string().contains("nothing was typed")), "{res:?}");
+        assert!(web.typed.lock().unwrap_or_else(|p| p.into_inner()).is_empty(), "nothing typed on the web");
+        // Phone: another app came to the front during the wait.
+        crate::secrets::set_scope(Some(crate::secrets::Scope { app: "shop".into(), web: None, android: Some("com.shop.app".into()), ios: None }));
+        let phone = Arc::new(Phone { front: Mutex::new(Some("com.shop.app".into())), typed: Mutex::new(Vec::new()) });
+        let ph = phone.clone();
+        let p = person(Box::new(move || *ph.front.lock().unwrap_or_else(|e| e.into_inner()) = Some("com.android.chrome".into())));
+        let res = type_with_timeout(&*phone, &step).await;
+        p.join().expect("person");
+        assert!(res.as_ref().is_err_and(|e| e.to_string().contains("nothing was typed")), "{res:?}");
+        assert!(phone.typed.lock().unwrap_or_else(|p| p.into_inner()).is_empty(), "nothing typed on the phone");
+        crate::secrets::set_scope(None);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(crate::codes::ENV) };
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A web page whose address can change while a step waits (L-E1).
+    struct Moving {
+        url: Mutex<String>,
+        typed: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Driver for Moving {
+        fn platform(&self) -> Platform {
+            Platform::Web
+        }
+        async fn current_url(&self) -> Option<String> {
+            Some(self.url.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        }
+        async fn url_of(&self, _: &Selector) -> Option<String> {
+            self.current_url().await
+        }
+        async fn open(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn snapshot(&self) -> Result<Snapshot> {
+            Ok(Snapshot::build("OTP", "", vec![node("textfield", "Code")], &mut RefRegistry::default()))
+        }
+        async fn tap(&self, _: &Selector) -> Result<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _: &Selector, text: &str) -> Result<()> {
+            self.typed.lock().unwrap_or_else(|p| p.into_inner()).push(text.to_owned());
+            Ok(())
+        }
+        async fn scroll(&self, _: Direction, _: Option<&Selector>) -> Result<()> {
+            Ok(())
+        }
+        async fn swipe(&self, _: Point, _: Point) -> Result<()> {
+            Ok(())
+        }
+        async fn back(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn screenshot(&self) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        async fn wait_idle(&self, _: Duration) -> Result<()> {
+            Ok(())
+        }
+        async fn eval_script(&self, _: &str) -> Result<Value> {
+            Ok(Value::Null)
+        }
+    }
+
+    /// Security PW1 L1: a flow never reads fastpilot's own folder, where the answers a run waits
+    /// for and the keys are: no upload from it, no `file://` page of it, whatever upload_dirs says.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_flow_never_reads_fastpilots_own_folder() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = std::env::temp_dir().join(format!("fp-pw1-l1-{}", std::process::id()));
+        let codes = home.join(".fastpilot/ui/codes");
+        std::fs::create_dir_all(&codes).expect("codes");
+        std::fs::write(codes.join("0123456789abcdef0123456789abcdef.answer"), "s3cret").expect("answer");
+        std::fs::write(home.join("photo.png"), "png").expect("photo");
+        // SAFETY: test-only env mutation, serialized by ENV_LOCK.
+        unsafe { std::env::set_var("HOME", &home) };
+        let web = Recorder { platform: Platform::Web, calls: Arc::new(Mutex::new(Vec::new())) };
+        let answer = codes.join("0123456789abcdef0123456789abcdef.answer");
+        for flow in [
+            format!("- uploadFile: {{ into: Lampiran, files: [\"{}\"] }}\n", answer.display()),
+            format!("- uploadFile: {{ into: Lampiran, files: [\"{}/photos/../.fastpilot/ui/codes/x.answer\"] }}\n", home.display()),
+            format!("- openUrl: \"file://{}\"\n", answer.display()),
+        ] {
+            let step = crate::dsl::parse_flow(&flow).expect("flow").steps.remove(0).step;
+            let e = type_with_timeout(&web, &step).await.expect_err(&flow);
+            assert!(e.to_string().contains("fastpilot's own folder"), "{flow}: {e}");
+        }
+        assert!(web.calls.lock().unwrap_or_else(|p| p.into_inner()).iter().all(|c| !c.contains(".fastpilot")), "nothing read");
+        assert!(!crate::policy::private_path(&home.join("photo.png")), "other files stay allowed");
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("HOME") };
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Security #237 M1 (E5): a 1-character password is held to its app's site wherever a step puts

@@ -46,6 +46,11 @@ pub fn set_test(title: &str, codes: &[String]) {
     }
 }
 
+/// The test the run works on (its title), for an ask's card.
+pub(crate) fn test_title() -> String {
+    TEST.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 /// Is `name` a one-time code in this run (by its name, or by its test's step)?
 pub fn is_run_code(name: &str) -> bool {
     crate::dsl::is_code(name, "") || NAMES.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|n| n == name)
@@ -128,7 +133,7 @@ fn read_code(path: &Path) -> Option<String> {
     valid(&v).then_some(v)
 }
 
-fn ensure_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn ensure_dir(dir: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(std::io::Error::other("the folder is a symlink"));
     }
@@ -144,7 +149,7 @@ fn ensure_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// A new owner-only file (never over an existing one or through a link).
-fn create_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn create_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -164,7 +169,7 @@ pub struct Asked {
     pub until_ms: u64,
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -193,6 +198,10 @@ pub fn pending(dir: &Path) -> Vec<Asked> {
             continue;
         };
         if dir.join(format!("{id}.code")).exists() {
+            continue;
+        }
+        // PW1: a password ask has its own card (asks.rs), never the one-time code field.
+        if v["kind"] == "password" {
             continue;
         }
         let name = v["name"].as_str().unwrap_or("").to_owned();

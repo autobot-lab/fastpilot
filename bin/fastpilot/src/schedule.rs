@@ -994,8 +994,10 @@ pub fn start_now(id: &str) -> Res<()> {
     let err = out.try_clone().map_err(|e| undo(format!("Could not prepare the schedule files: {e}")))?;
     let mut child = std::process::Command::new(exe().map_err(undo)?)
         .args(["schedule", "run", id])
-        // V042: a person clicked Run now: the first iPhone test may build the runner.
+        // V042: a person clicked Run now: the first iPhone test may build the runner, and the
+        // person can be asked for a one-time code or a password (E1/PW1).
         .env("FASTPILOT_RUN_BY_PERSON", "1")
+        .env(crate::ui::person_env().0, crate::ui::person_env().1)
         .stdin(std::process::Stdio::null())
         .stdout(out)
         .stderr(err)
@@ -1050,6 +1052,10 @@ pub async fn run(id: &str) -> Res<bool> {
     // (#253, Security #208 L1: with the dashboard's key). `fastpilot run` still prefers the app
     // whose folder it runs in, and S-1 still holds. No other app's name passes through.
     cmd.env_remove("FASTPILOT_APP").env_remove("FASTPILOT_APP_KEY");
+    // Security PW1 L2: a schedule nobody started now asks nobody (no 10-minute or 3-minute wait).
+    if std::env::var_os("FASTPILOT_RUN_BY_PERSON").is_none() {
+        cmd.env_remove(fastpilot_core::codes::ENV);
+    }
     if std::env::var_os("FASTPILOT_DIR").is_none()
         && let Some(app) = s.app.as_deref()
         && let Ok(key) = std::fs::read_to_string(crate::browsers::dir().join("app-key"))

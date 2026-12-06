@@ -257,6 +257,37 @@ pub fn upload_dirs() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// Security PW1 L1: fastpilot's own folder (`~/.fastpilot`: keys, the dashboard's key, the
+/// answers a run waits for) and the dashboard's ask folder are never read by a flow, whatever
+/// `upload_dirs` says: no `uploadFile` from there, no `file://` page of it.
+pub fn private_path(file: &std::path::Path) -> bool {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join(".fastpilot");
+    // `..` taken away by the letters, so a missing folder on the way cannot hide where it goes.
+    let lexical = |p: &std::path::Path| {
+        let mut out = std::path::PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    let mine: Vec<std::path::PathBuf> = [Some(home), crate::codes::dir()].into_iter().flatten().flat_map(|d| [d.canonicalize().unwrap_or_else(|_| lexical(&d)), lexical(&d)]).collect();
+    // A file that does not exist (yet) is judged by its folder, so links cannot hide it either.
+    let l = lexical(file);
+    let f = file.canonicalize().ok().or_else(|| l.parent().and_then(|p| p.canonicalize().ok()).map(|p| p.join(l.file_name().unwrap_or_default()))).unwrap_or(l.clone());
+    mine.iter().any(|d| f.starts_with(d) || l.starts_with(d))
+}
+
+/// Security PW1 L1: a `file://` address inside fastpilot's own folder (see [`private_path`]).
+pub fn private_url(url: &str) -> bool {
+    url::Url::parse(url).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).is_some_and(|p| private_path(&p))
+}
+
 /// Whether `file` lies inside one of `dirs` (both resolved, so `..` and links cannot leave them).
 pub fn upload_allowed(file: &std::path::Path, dirs: &[std::path::PathBuf]) -> bool {
     if dirs.is_empty() {
