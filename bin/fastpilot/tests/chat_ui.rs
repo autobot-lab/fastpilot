@@ -2762,7 +2762,7 @@ fn a_password_asked_mid_run_is_typed_and_saved_only_after_the_sign_in_passed() {
     std::fs::write(tests.join("login.md"), format!("# Login\nplatform: web\ntarget: file://{target}\n- Sign in with a@b.com / ${{DEMO_PASS}} and tap \"Masuk\"\n- Check that \"Budi\" is visible\n")).expect("test");
     let saved = home.join(".fastpilot/keys/secrets").join(&app).join("DEMO_PASS");
 
-    let mut ask = |get: &mut dyn FnMut(&str) -> Value, from: usize| -> Value {
+    let ask = |get: &mut dyn FnMut(&str) -> Value, from: usize| -> Value {
         let until = Instant::now() + Duration::from_secs(90);
         loop {
             let v = get("/api/asks");
