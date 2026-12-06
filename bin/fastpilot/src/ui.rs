@@ -278,6 +278,8 @@ pub async fn ui(args: &[String]) -> Res<()> {
     }
     say("Ctrl-C stops it.");
     tokio::spawn(keep_takeovers());
+    // PW1: the passwords runs ask for (saved only after the page took them, 3 tries).
+    tokio::spawn(crate::asks_api::watch());
     axum::serve(listener, router(state)).await?;
     Ok(())
 }
@@ -323,6 +325,7 @@ pub fn router(state: Arc<Ui>) -> Router {
         .route("/api/chat/run", post(chat_run))
         .route("/api/chat/undo", post(chat_undo))
         .route("/api/codes", get(codes_list).post(codes_answer))
+        .route("/api/asks", get(crate::asks_api::list).post(crate::asks_api::change))
         .route("/api/chats", get(chats_api))
         .route("/api/claude/signin", post(claude_signin))
         .route("/api/agents", get(agents_api).post(agents_change))

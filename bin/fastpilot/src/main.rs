@@ -3,6 +3,7 @@
 mod agents;
 mod apps;
 mod approve;
+mod asks_api;
 mod bench;
 mod browsers;
 mod chat;

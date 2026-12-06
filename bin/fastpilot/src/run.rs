@@ -1861,6 +1861,7 @@ mod tests {
             started: std::sync::atomic::AtomicBool::new(false),
             infra: Mutex::new(None),
             no_code: Mutex::new(None),
+            no_password: Mutex::new(None),
         };
         let names = |tools: Vec<Value>| tools.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect::<Vec<_>>();
         assert!(names(Agent::tools(Some(&side))).contains(&"step".to_owned()) && !names(Agent::tools(None)).contains(&"step".to_owned()));
