@@ -1697,6 +1697,9 @@ async fn turn(agent: &str, text: &str, tickets: Option<&str>, bot: u64, resume: 
     // D10a: the agent's sessions are tagged in Live, and its own blocked words add to the global list.
     // v0.6: Chat's Jira writes go through cards the user clicks, never the bot's own tool call.
     let mut env = json!({ "FASTPILOT_AGENT": me.id, "FASTPILOT_AGENT_NAME": me.name, "FASTPILOT_JIRA_WRITES": "cards", "FASTPILOT_CHAT": agent });
+    // E1/PW1: the person in this chat can be asked for a one-time code or a password.
+    let (k, v) = crate::ui::person_env();
+    env[k] = json!(v);
     // QA #6103: Chat's fastpilot works for the dashboard's current app (its saved passwords, still
     // only on its own site), whatever folder Claude Code starts it in.
     if std::env::var_os("FASTPILOT_DIR").is_none()

@@ -122,10 +122,35 @@ fn ids_ok(app: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// PW1 F3: the marker of a saved password the page rejected (owner-only, no value).
+fn not_working_file(app: &str, name: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    home.join(".fastpilot").join("keys").join("not-working").join(app).join(name)
+}
+
+/// PW1 F3: the page rejected the saved password `name` of `app`: it is not typed again until the
+/// person enters it anew (a new value clears the mark).
+pub fn mark_not_working(app: &str, name: &str) {
+    if ids_ok(app, name).is_err() {
+        return;
+    }
+    let p = not_working_file(app, name);
+    if let Some(dir) = p.parent() {
+        let _ = crate::codes::ensure_dir(dir);
+    }
+    let _ = crate::codes::create_private(&p, "");
+}
+
+/// Did the page reject the saved password `name` of `app` (see [`mark_not_working`])?
+pub fn not_working(app: &str, name: &str) -> bool {
+    ids_ok(app, name).is_ok() && std::fs::symlink_metadata(not_working_file(app, name)).is_ok()
+}
+
 /// Keep `value` for `name` of `app` (replacing an older one).
 pub fn set(app: &str, name: &str, value: &str) -> Result<(), String> {
     ids_ok(app, name)?;
     check_value(value)?;
+    let _ = std::fs::remove_file(not_working_file(app, name));
     let account = format!("{app}/{name}");
     let v = hex(value);
     match crate::jira::token::backend() {
@@ -193,9 +218,10 @@ pub fn remove(app: &str, name: &str) -> Result<(), String> {
     if has(app, name) { Err("still stored".into()) } else { Ok(()) }
 }
 
-/// The value for `name` in the current app's key store, if there is an app and a value.
+/// The value for `name` in the current app's key store, if there is an app and a value the page
+/// did not reject (PW1 F3: a rejected one is never typed silently again).
 pub fn lookup(name: &str) -> Option<String> {
-    scope().and_then(|s| get(&s.app, name))
+    scope().filter(|s| !not_working(&s.app, name)).and_then(|s| get(&s.app, name))
 }
 
 /// S-1: may a secret be used on `url` (the open page, or an address it goes to) of a session on

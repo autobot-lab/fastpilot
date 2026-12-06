@@ -189,10 +189,9 @@ pub async fn ui(args: &[String]) -> Res<()> {
     }
     // E6: work in the current app's folder (or this project folder, listed as a Repo app).
     crate::apps::enter(true);
-    // E1: runs and Chat started from here ask this dashboard for a one-time code (one hidden field
-    // in Chat) instead of failing; a run started in a terminal has no one to ask.
-    // SAFETY: set once at start, before this dashboard starts any run, chat or thread of its own.
-    unsafe { std::env::set_var(fastpilot_core::codes::ENV, code_dir()) };
+    // E1/PW1: only what a person starts from here (a Chat turn, Run now, run on all platforms) gets
+    // this dashboard's ask folder ([`person_env`]); a schedule or a terminal run has no one to ask
+    // and never waits (Security PW1 L2: a positive marker, never inherited by everything).
     // v0.7.1 FC8: agents from before get their explicit skill list (General QA + what they had).
     for name in crate::control::migrate_skills() {
         tracing::info!(agent = %name, "skills: General QA plus the specialist skills it had");
@@ -948,6 +947,24 @@ async fn chat_decide(axum::Json(body): axum::Json<Value>) -> Response {
 /// E1: where runs started from this dashboard ask for one-time codes (owner-only).
 fn code_dir() -> std::path::PathBuf {
     crate::browsers::dir().join("codes")
+}
+
+/// E1/PW1 (Security L2): the ask folder for a run a person started from this dashboard; a run
+/// started without it (a schedule, a terminal) never asks anyone. `(name, value)` for its env.
+pub(crate) fn person_env() -> (&'static str, String) {
+    (fastpilot_core::codes::ENV, code_dir().display().to_string())
+}
+
+/// [`person_env`] for a run started here for a person, when there is someone to ask: this is the
+/// dashboard, or a process the dashboard started for a person (it has the folder already). A run
+/// started from a terminal asks nobody.
+pub(crate) fn person_env_here() -> Option<(&'static str, String)> {
+    let here = std::env::var(fastpilot_core::codes::ENV).ok().filter(|d| !d.is_empty());
+    match (here, APP_KEY.get()) {
+        (Some(d), _) => Some((fastpilot_core::codes::ENV, d)),
+        (None, Some(_)) => Some(person_env()),
+        (None, None) => None,
+    }
 }
 
 /// E1: the one-time codes runs wait for now (names and tests, never a value).

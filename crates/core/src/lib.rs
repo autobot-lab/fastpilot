@@ -1,6 +1,7 @@
 //! fastpilot core: the platform-agnostic driver contract, selectors, snapshots,
 //! the flow DSL and the flow engine. Drivers (web, android, ios) live in their own crates.
 
+pub mod asks;
 pub mod change;
 pub mod claim;
 pub mod codes;

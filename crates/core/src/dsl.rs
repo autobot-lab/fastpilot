@@ -1468,6 +1468,12 @@ fn lookup(name: &str) -> Result<String, String> {
         if crate::codes::is_run_code(name) {
             return crate::codes::ask(name);
         }
+        // PW1 F3: a saved password the page rejected is not typed again silently.
+        if crate::secrets::scope().is_some_and(|s| crate::secrets::not_working(&s.app, name)) {
+            return Err(format!(
+                "setup needed: the test needs the password {name}; the saved one did not work last time, so it is not typed again. The user enters it again in the dashboard; nothing was typed"
+            ));
+        }
         return Err(format!(
             "setup needed: the test needs the password {name} and it is not saved for this app. The user sets it once in the dashboard (ask for it in Chat, or Settings › Secrets), or lists it in FASTPILOT_VARS and gives it in the environment fastpilot starts in; nothing was typed"
         ));
@@ -1639,6 +1645,23 @@ pub(crate) fn asks_code(text: &str, local: &HashMap<String, String>) -> bool {
         Some(v) => deferred(v).is_some_and(|t| var_names(t).iter().any(|c| unsaved_code(c))),
         None => unsaved_code(n),
     })
+}
+
+/// PW1: a password no one saved for the app, that the person is asked for when its step types it
+/// (dashboard runs started by a person only): not a one-time code, not in the environment.
+pub(crate) fn unsaved_password(name: &str) -> bool {
+    crate::asks::asking()
+        && crate::secrets::scope().is_some()
+        && crate::secrets::check_name(name).is_ok()
+        && !crate::codes::is_run_code(name)
+        && crate::secrets::lookup(name).is_none()
+        && !(allowed().iter().any(|a| a == name) && std::env::var(name).is_ok())
+}
+
+/// Security PW1 M1: does `text` type a password the person will be asked for? Such a step is held
+/// to the app's own site (S-1) before anyone is asked, like a saved password or a one-time code.
+pub(crate) fn asks_password(text: &str, local: &HashMap<String, String>) -> bool {
+    var_names(text).iter().any(|n| !local.contains_key(n) && unsaved_password(n))
 }
 
 /// Security #233 M1: a code the person typed is masked and kept to the app's own site (S-1), as
