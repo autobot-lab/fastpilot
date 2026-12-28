@@ -14,9 +14,12 @@ exe="$app/$(plutil -extract CFBundleExecutable raw "$plist")"
 lipo "$exe" -verify_arch arm64 || fail "no arm64 in $exe"
 [[ -f "$app/PlugIns/FastpilotRunner.xctest/FastpilotRunner" ]] || fail "no test bundle inside"
 [[ ! -e "$app/embedded.mobileprovision" ]] || fail "has a provisioning profile"
-if codesign -dv "$app" 2>&1 | grep -q '^TeamIdentifier=[A-Z0-9]\{10\}$'; then
-  # Xcode's own runner template can keep Apple's signature; a team here would be ours.
-  codesign -dv "$app" 2>&1 | grep -q '^Identifier=com.apple.test' || fail "is signed by a team"
+# Xcode's runner template can keep Apple's own signature; a developer or distribution certificate can not
+# be there. Read once into a variable: `codesign | grep -q` fails under pipefail when grep quits early.
+sig=$(codesign -dvv "$app" 2>&1 || true)
+grep -E '^(Identifier|Authority|TeamIdentifier|Signature)=|not signed' <<<"$sig" | sed 's/^/signature: /' || true
+if grep -qE '^Authority=(Apple|iPhone) (Development|Developer|Distribution)' <<<"$sig"; then
+  fail "is signed by a developer team"
 fi
 
 mkdir -p "$out"
