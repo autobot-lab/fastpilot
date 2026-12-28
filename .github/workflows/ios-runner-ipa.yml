@@ -46,3 +46,28 @@ jobs:
           path: ${{ runner.temp }}/out/
           if-no-files-found: error
           retention-days: 90
+      # Spike evidence only, drop before this workflow is kept: which developer disk image Xcode
+      # 27.2 carries, as git blob hashes, to compare with public copies. Nothing is uploaded.
+      - name: Hash Apple's developer disk image
+        if: always()
+        run: |
+          set +e
+          app="${DEVELOPER_DIR%/Contents/Developer}"
+          find "$app/Contents" /Library/Developer/DeveloperDiskImages /Library/Developer/CoreDevice \
+            -name '*DDI*' -maxdepth 6 2>/dev/null
+          for dmg in $(find "$app/Contents/Resources/CoreDeviceDDIs" /Library/Developer/DeveloperDiskImages \
+            /Library/Developer/CoreDevice/CandidateDDIs -name 'iOS_DDI.dmg' 2>/dev/null); do
+            echo "== $dmg"
+            mnt="$(mktemp -d)"
+            hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mnt" "$dmg" || continue
+            (cd "$mnt" && find . -type f -size +100c ! -name '.*' | while read -r f; do
+              echo "$(git hash-object --no-filters "$f") $(stat -f %z "$f") $f"
+            done)
+            hdiutil detach -quiet "$mnt"
+          done
+          echo "== download types Xcode knows"
+          find "$app/Contents" /Library/Developer/PrivateFrameworks -type f \
+            \( -name DVTDownloads -o -name 'CoreDevice*' \) -size +20k 2>/dev/null | while read -r f; do
+            strings -a "$f" | grep -oE 'com\.apple\.MobileAsset\.[A-Za-z0-9_.]+'
+          done | sort -u
+          exit 0
