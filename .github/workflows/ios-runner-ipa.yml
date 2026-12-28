@@ -1,0 +1,48 @@
+# E18 spike: the iPhone runner, built once with Xcode 27 and left unsigned, so a Mac without a
+# matching Xcode can sign it with the user's own Apple ID. Workflow artifact only, never a release
+# asset. No secrets, no signing identity.
+name: ios runner ipa
+on:
+  pull_request:
+    paths: [ios-runner/**, .github/workflows/ios-runner-ipa.yml]
+  push:
+    branches: [spike/e18-part-a]
+    paths: [ios-runner/**, .github/workflows/ios-runner-ipa.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-runner-ipa-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      # Pinned: the image's default Xcode moves.
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build unsigned
+        run: |
+          xcodebuild -version
+          xcodebuild build-for-testing \
+            -project ios-runner/FastpilotRunner.xcodeproj \
+            -scheme FastpilotRunnerDevice \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            -quiet
+      - name: Pack and check
+        run: ios-runner/pack-ipa.sh "$RUNNER_TEMP/dd/Build/Products/Debug-iphoneos/FastpilotRunner-Runner.app" "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fastpilot-runner-unsigned-ipa
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 90
