@@ -65,9 +65,23 @@ jobs:
             done)
             hdiutil detach -quiet "$mnt"
           done
-          echo "== download types Xcode knows"
-          find "$app/Contents" /Library/Developer/PrivateFrameworks -type f \
-            \( -name DVTDownloads -o -name 'CoreDevice*' \) -size +20k 2>/dev/null | while read -r f; do
-            strings -a "$f" | grep -oE 'com\.apple\.MobileAsset\.[A-Za-z0-9_.]+'
-          done | sort -u
+          echo "== which Xcode the image is from"
+          for x in /Applications/Xcode_27*.app; do echo "$x $(defaults read "$x/Contents/version.plist" ProductBuildVersion)"; done
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint /tmp/ddi /Library/Developer/CoreDevice/CandidateDDIs/iOS_DDI.dmg
+          cat /tmp/ddi/version.plist
+          plutil -p /tmp/ddi/Restore/Restore.plist | head -40
+          hdiutil detach -quiet /tmp/ddi
+          find "$app/Contents" -name '*.pkg' -size +1000k -exec ls -l {} +
+          for pkg in "$app"/Contents/Resources/Packages/*.pkg; do
+            pkgutil --payload-files "$pkg" 2>/dev/null | grep DDI | sed "s|^|$(basename "$pkg"): |"
+          done
+          echo "== who asks for XcodeDeviceSupport"
+          grep -rl --include='*' 'MobileAsset.XcodeDeviceSupport' "$app/Contents/SharedFrameworks" \
+            "$app/Contents/Frameworks" "$app/Contents/Developer/usr/bin" "$app/Contents/PlugIns" \
+            /Library/Developer/PrivateFrameworks 2>/dev/null | sort -u | while read -r f; do
+            echo "-- $f"
+            strings -a "$f" | grep -iE 'XcodeDeviceSupport|gdmf|mesu|AssetAudience|DeviceSupport|DDI|DeveloperDiskImage' | sort -u | head -80
+            strings -a "$f" | grep -oE '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}' | sort -u | head
+          done
+          xcodebuild -help | grep -iA3 -E 'download|component'
           exit 0
