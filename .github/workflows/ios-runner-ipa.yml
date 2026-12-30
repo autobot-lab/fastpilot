@@ -1,6 +1,6 @@
 # E18 spike: the iPhone runner, built once with Xcode 27 and left unsigned, so a Mac without a
-# matching Xcode can sign it with the user's own Apple ID. Workflow artifact only, never a release
-# asset. No secrets, no signing identity.
+# matching Xcode can sign it with the user's own certificate and development profile. Workflow
+# artifact only, never a release asset. No secrets, no signing identity.
 name: ios runner ipa
 on:
   pull_request:

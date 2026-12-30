@@ -38,21 +38,13 @@ pub fn personalized(image: &Image, ids: &Dictionary, ecid: u64, nonce: Vec<u8>) 
     take_out(req, image, ids)
 }
 
-/// Same content as `cryptexd::install_ddi`.
-pub fn cryptex(image: &Image, chip: &Dictionary, nonce: &[u8]) -> Res<Dictionary> {
-    let mut req = TSSRequest::new();
-    req.add_cryptex1_tags(&image.identity, chip, nonce)?;
-    take_out(req, image, chip)
-}
-
 /// `TSSRequest` has no way to read it whole, only `remove` by name. So remove every name that can
 /// be in it, then make sure nothing is left: a half request must not go out.
 fn take_out(mut req: TSSRequest, image: &Image, ids: &Dictionary) -> Res<Dictionary> {
     const CLIENT: [&str; 3] = ["@HostPlatformInfo", "@VersionInfo", "@UUID"];
-    const OTHER: [&str; 17] = [
+    const OTHER: [&str; 11] = [
         "@ApImg4Ticket",
         "@BBTicket",
-        "@Cryptex1,Ticket",
         "ApBoardID",
         "ApChipID",
         "ApECID",
@@ -62,11 +54,6 @@ fn take_out(mut req: TSSRequest, image: &Image, ids: &Dictionary) -> Res<Diction
         "ApSecurityMode",
         "SepNonce",
         "UID_MODE",
-        "Cryptex1,Nonce",
-        "Cryptex1,ProductionMode",
-        "Cryptex1,UDID",
-        "Cryptex1,UniqueTagList",
-        "Cryptex1,ChipID",
     ];
     let manifest = image
         .identity
@@ -141,8 +128,5 @@ fn ticket(answer: &[u8]) -> Res<Vec<u8>> {
             format!("Apple said no: {start}")
         })?;
     let answer: Dictionary = plist::from_bytes(plist.as_bytes())?;
-    if let Some(ticket) = answer.get("Cryptex1,Ticket").and_then(Value::as_data) {
-        return Ok(ticket.to_vec());
-    }
     Ok(extract_img4_ticket(&answer)?)
 }
